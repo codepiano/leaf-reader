@@ -267,11 +267,11 @@ fn page(
             r#"<a href="/{key}/chapter/{target}" rel="{rel}" aria-keyshortcuts="{shortcut}">{label}</a>"#
         )
     };
-    let prev = index.checked_sub(1).map_or_else(String::new, |target| {
-        link(target, "prev", "ArrowLeft", "上一章")
-    });
+    let prev = index
+        .checked_sub(1)
+        .map_or_else(String::new, |target| link(target, "prev", "B", "上一章"));
     let next = if index + 1 < total {
-        link(index + 1, "next", "ArrowRight", "下一章")
+        link(index + 1, "next", "N", "下一章")
     } else {
         String::new()
     };
@@ -331,9 +331,8 @@ mod tests {
         assert!(first.contains("月光正文"));
         assert!(!first.contains("前言段落"));
         assert!(!first.contains("白鹭正文"));
-        assert!(
-            first.contains(r#"href="/key/chapter/2" rel="next" aria-keyshortcuts="ArrowRight""#)
-        );
+        assert!(first.contains(r#"href="/key/chapter/2" rel="next" aria-keyshortcuts="N""#));
+        assert!(first.contains(r#"href="/key/chapter/0" rel="prev" aria-keyshortcuts="B""#));
         assert!(first.contains(r#"<script src="/key/navigation.js"></script>"#));
         assert_eq!(
             content(&state, token, "key", "navigation.js").unwrap().1,

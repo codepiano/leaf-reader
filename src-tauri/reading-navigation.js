@@ -1,8 +1,9 @@
 const chapterNavigation = document.querySelector("body > #chapter-navigation");
 
 document.addEventListener("keydown", (event) => {
+  const key = event.key.toLowerCase();
   if (
-    (event.key !== "ArrowLeft" && event.key !== "ArrowRight") ||
+    (key !== "b" && key !== "n") ||
     event.defaultPrevented || event.isComposing || event.repeat ||
     event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
   ) return;
@@ -13,7 +14,7 @@ document.addEventListener("keydown", (event) => {
     (target.isContentEditable || target.closest("input, textarea, select, button, summary"))
   ) return;
 
-  const direction = event.key === "ArrowLeft" ? "prev" : "next";
+  const direction = key === "b" ? "prev" : "next";
   const link = chapterNavigation.querySelector(`a[rel="${direction}"]`);
   if (!link) return;
 
