@@ -1,4 +1,4 @@
-const chapterNavigation = document.querySelector("body > #chapter-navigation");
+const chapterNavigation = document.getElementById("chapter-navigation");
 
 document.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
@@ -21,3 +21,36 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   link.click();
 });
+
+const tableOfContents = document.getElementById("reading-toc");
+if (tableOfContents) {
+  const collapsedKey = "leaf.reading.toc-collapsed";
+  try {
+    tableOfContents.open = sessionStorage.getItem(collapsedKey) !== "true";
+  } catch {
+    // The directory remains usable when storage is unavailable.
+  }
+
+  const revealCurrentEntry = () => {
+    if (!tableOfContents.open) return;
+    const current = tableOfContents.querySelector("[aria-current='location']");
+    if (!current?.getClientRects().length) return;
+
+    const navigation = tableOfContents.querySelector("nav");
+    const viewport = navigation.getBoundingClientRect();
+    const bounds = current.getBoundingClientRect();
+    if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) {
+      navigation.scrollTop += bounds.top - viewport.top;
+    }
+  };
+
+  tableOfContents.addEventListener("toggle", () => {
+    try {
+      sessionStorage.setItem(collapsedKey, String(!tableOfContents.open));
+    } catch {
+      // The native disclosure still controls the current page.
+    }
+    revealCurrentEntry();
+  });
+  revealCurrentEntry();
+}

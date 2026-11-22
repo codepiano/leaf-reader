@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     borrow::Cow,
+    fmt::Write as _,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -172,6 +173,16 @@ fn content(
             SessionBook::Pdf(_) | SessionBook::Comic(_) => Err("分页图书不支持共读".into()),
         };
     }
+    let (route, entry) = route
+        .split_once("?toc=")
+        .map_or((route, None), |(route, entry)| {
+            (
+                route,
+                percent_encoding::percent_decode_str(entry)
+                    .decode_utf8()
+                    .ok(),
+            )
+        });
     let index: usize = route
         .strip_prefix("chapter/")
         .and_then(|i| i.parse().ok())
@@ -190,9 +201,16 @@ fn content(
     let total = session.view_chapters.len();
     let source = read_chapter(session, index)?;
     let source = excerpt(&source, &chapter)?;
+    let toc = render_toc(
+        key,
+        &session.view_toc,
+        index,
+        entry.as_deref(),
+        &chapter.start_fragment,
+    );
     drop(active);
     Ok((
-        page(key, index, total, &title, &chapter, source).into_bytes(),
+        page(key, index, total, &title, &chapter, source, &toc).into_bytes(),
         "text/html; charset=utf-8",
     ))
 }
@@ -230,6 +248,119 @@ fn excerpt<'a>(source: &'a str, chapter: &Chapter) -> Result<&'a str, String> {
         .ok_or_else(|| "子书的正文范围无效".into())
 }
 
+const BOOK_ANCHOR_PREFIX: &str = "book-anchor-";
+
+fn render_toc(
+    key: &str,
+    tree: &[TocEntry],
+    index: usize,
+    requested: Option<&str>,
+    start_fragment: &str,
+) -> String {
+    if tree.is_empty() {
+        return String::new();
+    }
+    let entries = epub::walk_toc(tree);
+    let chapter_entries = || {
+        entries
+            .iter()
+            .copied()
+            .filter(|entry| entry.chapter == Some(index))
+    };
+    let current = chapter_entries()
+        .find(|entry| Some(entry.id.as_str()) == requested)
+        .or_else(|| chapter_entries().find(|entry| entry.fragment == start_fragment))
+        .or_else(|| chapter_entries().next());
+    let mut expanded = HashSet::new();
+    if let Some(current) = current {
+        toc_ancestors(tree, &current.id, &mut expanded);
+    }
+    let mut html = String::from(
+        r#"<aside class="reading-sidebar"><details id="reading-toc" open><summary>目录</summary><nav aria-label="本书目录">"#,
+    );
+    write_toc_entries(
+        &mut html,
+        key,
+        tree,
+        current.map(|entry| entry.id.as_str()),
+        &expanded,
+    );
+    html.push_str("</nav></details></aside>");
+    html
+}
+
+fn toc_ancestors<'a>(tree: &'a [TocEntry], current: &str, expanded: &mut HashSet<&'a str>) -> bool {
+    tree.iter().any(|entry| {
+        if entry.id == current {
+            true
+        } else if toc_ancestors(&entry.children, current, expanded) {
+            expanded.insert(entry.id.as_str());
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn write_toc_entries(
+    html: &mut String,
+    key: &str,
+    tree: &[TocEntry],
+    current: Option<&str>,
+    expanded: &HashSet<&str>,
+) {
+    html.push_str("<ul>");
+    for entry in tree {
+        html.push_str("<li>");
+        let title = text_book::escape(&entry.title);
+        let active = if current == Some(entry.id.as_str()) {
+            r#" aria-current="location""#
+        } else {
+            ""
+        };
+        let group = !entry.children.is_empty();
+        if group {
+            let open = if expanded.contains(entry.id.as_str()) {
+                " open"
+            } else {
+                ""
+            };
+            write!(html, "<details{open}><summary{active}>{title}</summary>").unwrap();
+        }
+        if let Some(chapter) = entry.chapter {
+            let id = text_book::encode_path(&entry.id);
+            let fragment = if entry.fragment.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "#{BOOK_ANCHOR_PREFIX}{}",
+                    text_book::encode_path(&entry.fragment)
+                )
+            };
+            let active_link = if group { "" } else { active };
+            write!(
+                html,
+                r#"<a href="/{key}/chapter/{chapter}?toc={id}{fragment}"{active_link}"#
+            )
+            .unwrap();
+            if group {
+                write!(html, r#" aria-label="从{title}开始阅读">从这里阅读"#).unwrap();
+            } else {
+                write!(html, ">{title}").unwrap();
+            }
+            html.push_str("</a>");
+        } else if !group {
+            write!(html, "<span>{title}</span>").unwrap();
+        }
+        if group {
+            write_toc_entries(html, key, &entry.children, current, expanded);
+            html.push_str("</details>");
+        }
+        html.push_str("</li>");
+    }
+    html.push_str("</ul>");
+}
+
 fn page(
     key: &str,
     index: usize,
@@ -237,11 +368,13 @@ fn page(
     title: &str,
     chapter: &Chapter,
     source: &str,
+    toc: &str,
 ) -> String {
     let path = chapter.path.clone();
     let route = format!("/{key}/image/");
     let sanitized = ammonia::Builder::default()
-        .add_generic_attributes(&["class"])
+        .add_generic_attributes(&["class", "id"])
+        .add_tag_attributes("a", &["name"])
         .add_clean_content_tags(&["title", "iframe", "object", "template"])
         .attribute_filter(
             move |element, attribute, value| match (element, attribute) {
@@ -252,6 +385,9 @@ fn page(
                         "{route}{}",
                         text_book::encode_path(&path)
                     )))
+                }
+                (_, "id") | ("a", "name") => {
+                    Some(Cow::Owned(format!("{BOOK_ANCHOR_PREFIX}{value}")))
                 }
                 (_, "src" | "href") => None,
                 _ => Some(Cow::Borrowed(value)),
@@ -276,14 +412,18 @@ fn page(
         String::new()
     };
     let heading = text_book::escape(&chapter.title);
-    let repeated = format!("<h2>{heading}</h2>");
-    let body = sanitized
+    // Keep the original anchor on the page title when it replaces a duplicate heading.
+    let repeated = format!("{heading}</h2>");
+    let (heading_attributes, body) = sanitized
         .trim_start()
-        .strip_prefix(&repeated)
-        .unwrap_or(&sanitized);
+        .strip_prefix("<h2")
+        .and_then(|element| element.split_once('>'))
+        .and_then(|(attributes, rest)| rest.strip_prefix(&repeated).map(|body| (attributes, body)))
+        .unwrap_or(("", &sanitized));
     let title = text_book::escape(title);
     let number = index + 1;
     let transcript = include_str!("../reading-transcript.css");
+    let directory_styles = include_str!("../reading-toc.css");
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{heading} · Leaf 共读</title>
 <style>
@@ -293,12 +433,18 @@ body{{box-sizing:border-box;margin:0 auto;padding:2rem 1.5rem 3rem;max-width:48r
 header,nav,small{{font:0.9rem/1.5 system-ui,sans-serif}}
 header{{border-bottom:1px solid currentColor;padding-bottom:.75rem}}
 img{{max-width:100%;height:auto}} pre,table{{overflow:auto;max-width:100%}}
-nav{{display:flex;gap:1rem;justify-content:space-between;align-items:center;border-top:1px solid currentColor;padding-top:1rem}}
+#chapter-navigation{{display:flex;gap:1rem;justify-content:space-between;align-items:center;border-top:1px solid currentColor;padding-top:1rem}}
 nav a{{color:inherit}} {transcript}
+{directory_styles}
 </style>
 <header>{title} · Leaf 共读</header>
-<main><article aria-label="{heading}"><h1>{heading}</h1>{body}</article></main>
+<div class="reading-layout">
+{toc}
+<div class="reading-content">
+<main><article aria-label="{heading}"><h1{heading_attributes}>{heading}</h1>{body}</article></main>
 <nav id="chapter-navigation" aria-label="章节导航">{prev}<span>第 {number} / {total} 章</span>{next}</nav>
+</div>
+</div>
 <script src="/{key}/navigation.js"></script>
 </html>"#
     )
@@ -356,6 +502,36 @@ mod tests {
     }
 
     #[test]
+    fn coreading_directory_reveals_the_selected_section_and_its_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ReaderState {
+            session: Mutex::new(None),
+            library: Mutex::new(Library::default()),
+            storage: dir.path().join("library.json"),
+        };
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/anthology.epub");
+        let book = open_path(&state, &fixture).unwrap();
+        let html = String::from_utf8(
+            content(&state, &book.token, "key", "chapter/2?toc=toc-0-1-1")
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert!(html.contains(r#"<details id="reading-toc" open><summary>目录</summary>"#));
+        assert!(html.contains("<details open><summary>三册随笔合集</summary>"));
+        assert!(html.contains("<details open><summary>第二本：散步</summary>"));
+        assert!(html.contains("<details><summary>第一本：窗边</summary>"));
+        assert!(html.contains("<details><summary>第三本：夜读</summary>"));
+        assert!(html.contains(r#"href="/key/chapter/2?toc=toc%2D0%2D1%2D1#book-anchor-b2" aria-current="location">午后的光"#));
+        assert!(html.contains(r#"id="book-anchor-b2""#));
+        assert_eq!(html.matches(r#" aria-current="location">"#).count(), 1);
+        let first =
+            String::from_utf8(content(&state, &book.token, "key", "chapter/1").unwrap().0).unwrap();
+        assert!(first.contains(r#"<h1 id="book-anchor-a">窗边的一小时</h1>"#));
+        assert!(!first.contains(">窗边的一小时</h2>"));
+    }
+
+    #[test]
     fn excerpt_cuts_at_child_book_boundaries_and_sanitizes_active_content() {
         let chapter = Chapter {
             title: "Child".into(),
@@ -371,6 +547,7 @@ mod tests {
             "Root",
             &chapter,
             excerpt(source, &chapter).unwrap(),
+            "",
         );
         assert!(html.contains("keep"));
         assert!(html.contains("/key/image/pic%2Ejpg"));

@@ -113,6 +113,7 @@ struct Session {
     id: String,
     book: SessionBook,
     view_chapters: Vec<Chapter>,
+    view_toc: Vec<TocEntry>,
     progress_weights: Vec<u64>,
     part_id: Option<String>,
 }
@@ -318,6 +319,7 @@ fn make_opened(
     };
     session.progress_weights = weights;
     session.view_chapters = chapters.clone();
+    session.view_toc = toc.clone();
     session.part_id = part_id.map(str::to_string);
     session.token = token();
     let (title, author) = details::names(
@@ -540,6 +542,7 @@ fn open_scoped_from(
         id,
         book,
         view_chapters: Vec::new(),
+        view_toc: Vec::new(),
         progress_weights: Vec::new(),
         part_id: None,
     };

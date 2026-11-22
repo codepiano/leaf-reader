@@ -1,0 +1,96 @@
+.reading-sidebar {
+  align-self: start;
+  min-width: 0;
+  margin-top: 1rem;
+  font: 0.9rem/1.5 system-ui, sans-serif;
+}
+
+#reading-toc {
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 0.6rem;
+}
+
+#reading-toc > summary {
+  padding: 0.55rem 0.8rem;
+  font-weight: 650;
+}
+
+#reading-toc > nav {
+  max-height: min(22rem, 60vh);
+  overflow: auto;
+  padding: 0.35rem 0.5rem 0.5rem;
+  border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+
+#reading-toc ul {
+  list-style-type: none;
+  margin: 0;
+  padding: 0;
+}
+
+#reading-toc ul ul {
+  margin-inline-start: 0.5rem;
+  padding-inline-start: 0.5rem;
+  border-inline-start: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+
+#reading-toc :is(summary, a) {
+  cursor: pointer;
+}
+
+#reading-toc li :is(summary, a, span) {
+  padding: 0.35rem 0.45rem;
+  border-radius: 0.3rem;
+}
+
+#reading-toc li :is(a, span) {
+  display: block;
+}
+
+#reading-toc li > details > a {
+  margin-inline-start: 0.8rem;
+}
+
+#reading-toc :is(a:hover, li summary:hover) {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+#reading-toc [aria-current="location"] {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-weight: 650;
+}
+
+#reading-toc :focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+.reading-content {
+  min-width: 0;
+}
+
+@media (min-width: 68rem) {
+  body:has(> .reading-layout > .reading-sidebar) {
+    max-width: 72rem;
+  }
+
+  .reading-layout:has(> .reading-sidebar) {
+    display: grid;
+    justify-content: center;
+    grid-template-columns: max-content minmax(0, 48rem);
+    gap: 1.75rem;
+  }
+
+  .reading-layout:has(> .reading-sidebar > #reading-toc[open]) {
+    grid-template-columns: minmax(0, 17rem) minmax(0, 48rem);
+  }
+
+  .reading-sidebar {
+    position: sticky;
+    top: 1.25rem;
+  }
+
+  #reading-toc > nav {
+    max-height: calc(100vh - 7rem);
+  }
+}
