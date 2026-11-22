@@ -48,7 +48,14 @@ pub fn open_browser_reading(
         .spawn(move || {
             while running.load(Ordering::Acquire) && session_exists(&reader, &token) {
                 match server.recv_timeout(Duration::from_millis(300)) {
-                    Ok(Some(request)) => reply(request, &reader, &host, &key, &token, &running),
+                    Ok(Some(request)) => reply(
+                        request,
+                        &reader.state::<ReaderState>(),
+                        &host,
+                        &key,
+                        &token,
+                        &running,
+                    ),
                     Ok(None) => {}
                     Err(_) => break,
                 }
@@ -79,7 +86,7 @@ fn session_exists(app: &tauri::AppHandle, token: &str) -> bool {
 
 fn reply(
     request: Request,
-    app: &tauri::AppHandle,
+    state: &ReaderState,
     host: &str,
     key: &str,
     token: &str,
@@ -99,7 +106,7 @@ fn reply(
         && header("Sec-Fetch-Site") != Some("cross-site")
         && running.load(Ordering::Acquire)
     {
-        route.and_then(|route| content(&app.state::<ReaderState>(), token, key, route).ok())
+        route.and_then(|route| content(state, token, key, route).ok())
     } else {
         None
     };
@@ -112,12 +119,15 @@ fn reply(
         ),
     };
     let mut response = Response::from_data(bytes).with_status_code(status);
+    let csp = format!(
+        "default-src 'none'; script-src http://{host}/{key}/navigation.js; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
     for (name, value) in [
         ("Content-Type", mime),
         ("Cache-Control", "no-store"),
         ("Referrer-Policy", "no-referrer"),
         ("X-Content-Type-Options", "nosniff"),
-        ("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+        ("Content-Security-Policy", &csp),
     ] {
         response.add_header(Header::from_bytes(name, value).expect("fixed response header"));
     }
@@ -135,6 +145,12 @@ fn content(
         .as_mut()
         .filter(|s| s.token == token)
         .ok_or("书籍已关闭")?;
+    if route == "navigation.js" {
+        return Ok((
+            include_bytes!("../reading-navigation.js").to_vec(),
+            "text/javascript; charset=utf-8",
+        ));
+    }
     if let Some(asset) = route.strip_prefix("image/") {
         let asset = percent_encoding::percent_decode_str(asset)
             .decode_utf8()
@@ -246,13 +262,16 @@ fn page(
         .replace("<h1>", "<h2>")
         .replace("<h1 ", "<h2 ")
         .replace("</h1>", "</h2>");
-    let link =
-        |target: usize, label: &str| format!(r#"<a href="/{key}/chapter/{target}">{label}</a>"#);
-    let prev = index
-        .checked_sub(1)
-        .map_or_else(String::new, |target| link(target, "上一章"));
+    let link = |target: usize, rel: &str, shortcut: &str, label: &str| {
+        format!(
+            r#"<a href="/{key}/chapter/{target}" rel="{rel}" aria-keyshortcuts="{shortcut}">{label}</a>"#
+        )
+    };
+    let prev = index.checked_sub(1).map_or_else(String::new, |target| {
+        link(target, "prev", "ArrowLeft", "上一章")
+    });
     let next = if index + 1 < total {
-        link(index + 1, "下一章")
+        link(index + 1, "next", "ArrowRight", "下一章")
     } else {
         String::new()
     };
@@ -279,7 +298,8 @@ nav a{{color:inherit}} {transcript}
 </style>
 <header>{title} · Leaf 共读</header>
 <main><article aria-label="{heading}"><h1>{heading}</h1>{body}</article></main>
-<nav aria-label="章节导航">{prev}<span>第 {number} / {total} 章</span>{next}</nav>
+<nav id="chapter-navigation" aria-label="章节导航">{prev}<span>第 {number} / {total} 章</span>{next}</nav>
+<script src="/{key}/navigation.js"></script>
 </html>"#
     )
 }
@@ -311,7 +331,14 @@ mod tests {
         assert!(first.contains("月光正文"));
         assert!(!first.contains("前言段落"));
         assert!(!first.contains("白鹭正文"));
-        assert!(first.contains(r#"href="/key/chapter/2""#));
+        assert!(
+            first.contains(r#"href="/key/chapter/2" rel="next" aria-keyshortcuts="ArrowRight""#)
+        );
+        assert!(first.contains(r#"<script src="/key/navigation.js"></script>"#));
+        assert_eq!(
+            content(&state, token, "key", "navigation.js").unwrap().1,
+            "text/javascript; charset=utf-8"
+        );
         assert!(first.contains(r#"src="/key/image/images/plate%2Epng""#));
         assert_eq!(
             content(&state, token, "key", "image/images/plate%2Epng")
