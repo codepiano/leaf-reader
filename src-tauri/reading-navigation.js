@@ -2,8 +2,9 @@ const chapterNavigation = document.getElementById("chapter-navigation");
 
 document.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
+  const space = key === " ";
   if (
-    (key !== "b" && key !== "n") ||
+    (!space && key !== "b" && key !== "n") ||
     event.defaultPrevented || event.isComposing || event.repeat ||
     event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
   ) return;
@@ -11,8 +12,18 @@ document.addEventListener("keydown", (event) => {
   const target = event.target;
   if (
     target instanceof HTMLElement &&
-    (target.isContentEditable || target.closest("input, textarea, select, button, summary"))
+    (
+      target.isContentEditable ||
+      target.closest("input, textarea, select, button, summary") ||
+      (space && target.closest("#reading-toc"))
+    )
   ) return;
+
+  if (space) {
+    const page = document.scrollingElement;
+    // scrollTop can be fractional even though the heights are rounded.
+    if (!page || page.scrollHeight - page.clientHeight - page.scrollTop > 1) return;
+  }
 
   const direction = key === "b" ? "prev" : "next";
   const link = chapterNavigation.querySelector(`a[rel="${direction}"]`);
