@@ -48,11 +48,10 @@ if (tableOfContents) {
     if (!current?.getClientRects().length) return;
 
     const navigation = tableOfContents.querySelector("nav");
-    const viewport = navigation.getBoundingClientRect();
+    const viewportTop = navigation.getBoundingClientRect().top + navigation.clientTop;
     const bounds = current.getBoundingClientRect();
-    if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) {
-      navigation.scrollTop += bounds.top - viewport.top;
-    }
+    const entryCenter = bounds.top + bounds.height / 2;
+    navigation.scrollTop += entryCenter - (viewportTop + navigation.clientHeight / 2);
   };
 
   tableOfContents.addEventListener("toggle", () => {
@@ -63,5 +62,6 @@ if (tableOfContents) {
     }
     revealCurrentEntry();
   });
+  window.addEventListener("resize", revealCurrentEntry);
   revealCurrentEntry();
 }
