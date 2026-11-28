@@ -121,7 +121,8 @@ impl BrowserView {
             // Nested TOC entries remain in-page links. Collection bounds are already explicit.
             let eligible = chapter.start_fragment.is_empty()
                 && chapter.end_fragment.is_empty()
-                && candidates.len() > 1;
+                && (candidates.len() > 1
+                    || candidates.iter().any(|entry| !entry.fragment.is_empty()));
             let source = match &mut session.book {
                 SessionBook::Epub(book) | SessionBook::Kindle { book, .. } if eligible => {
                     epub::read(
@@ -182,12 +183,40 @@ impl BrowserView {
                 cuts.sort_by_key(|(offset, _, _)| *offset);
                 cuts.dedup_by_key(|(offset, _, _)| *offset);
             }
-            if let Some(body) = body.filter(|_| cuts.len() > 1) {
+            let has_prefix = body.zip(cuts.first()).is_some_and(|(body, cut)| {
+                body.descendants()
+                    .take_while(|node| node.range().start < cut.0)
+                    .any(|node| {
+                        node.is_text()
+                            && node.text().is_some_and(|text| !text.trim().is_empty())
+                            && !node.ancestors().any(|parent| {
+                                matches!(parent.tag_name().name(), "script" | "style" | "template")
+                            })
+                            || matches!(node.tag_name().name(), "img" | "svg" | "math" | "table")
+                    })
+            });
+            if let Some(body) = body.filter(|_| has_prefix || cuts.len() > 1) {
+                if has_prefix {
+                    let title = view.sections.last().map_or_else(
+                        || "正文开头".to_string(),
+                        |previous| previous.chapter.title.clone(),
+                    );
+                    view.sections.push(Section {
+                        spine,
+                        chapter: Chapter {
+                            title,
+                            ..chapter.clone()
+                        },
+                        range: Some(body.range().start..cuts[0].0),
+                        leading_heading: false,
+                    });
+                }
                 for (position, (offset, entry, heading)) in cuts.iter().enumerate() {
-                    let start = if position == 0 {
-                        body.range().start
-                    } else {
+                    let begins_at_anchor = has_prefix || position > 0;
+                    let start = if begins_at_anchor {
                         *offset
+                    } else {
+                        body.range().start
                     };
                     let end = cuts.get(position + 1).map_or(body.range().end, |cut| cut.0);
                     view.sections.push(Section {
@@ -198,7 +227,7 @@ impl BrowserView {
                             ..chapter.clone()
                         },
                         range: Some(start..end),
-                        leading_heading: *heading && position > 0,
+                        leading_heading: *heading && begins_at_anchor,
                     });
                 }
             } else {
@@ -214,9 +243,13 @@ impl BrowserView {
             let mut fragments = HashMap::new();
             if !cuts.is_empty() {
                 for (anchor, node) in anchors {
-                    let target = cuts
-                        .partition_point(|(offset, _, _)| *offset <= node.range().start)
-                        .saturating_sub(1);
+                    let partition =
+                        cuts.partition_point(|(offset, _, _)| *offset <= node.range().start);
+                    let target = if has_prefix {
+                        partition
+                    } else {
+                        partition.saturating_sub(1)
+                    };
                     if target > 0 {
                         fragments.insert(anchor.to_string(), first + target);
                     }
@@ -466,10 +499,20 @@ fn content(
                     .ok(),
             )
         });
-    let index: usize = route
+    let route_index: usize = route
         .strip_prefix("chapter/")
         .and_then(|i| i.parse().ok())
         .ok_or("章节不存在")?;
+    // Saved directory links retain their meaning when a spine is split at a new boundary.
+    let index = entry
+        .as_deref()
+        .and_then(|id| {
+            epub::walk_toc(&view.toc)
+                .into_iter()
+                .find(|item| item.id == id)
+        })
+        .and_then(|item| item.chapter)
+        .unwrap_or(route_index);
     let section = view.sections.get(index).ok_or("章节不存在")?;
     let chapter = &section.chapter;
     let title = match &session.book {
@@ -719,12 +762,12 @@ fn page(
     let mut body = sanitized.as_str();
     let leading = sanitized.trim_start();
     if let Some(level) = leading.strip_prefix("<h").and_then(|value| value.get(..1)) {
-        if matches!(level, "2" | "3" | "4" | "5" | "6") {
+        if matches!(level, "1" | "2" | "3" | "4" | "5" | "6") {
             let start = &leading[3..];
             let close = format!("</h{level}>");
             if let Some((attributes, rest)) = start.split_once('>') {
                 if let Some((label, remainder)) = rest.split_once(&close) {
-                    if section.leading_heading || (level == "2" && label == heading) {
+                    if section.leading_heading || (matches!(level, "1" | "2") && label == heading) {
                         page_heading = format!("<h1{attributes}>{label}</h1>");
                         body = remainder;
                     }
@@ -965,7 +1008,8 @@ mod tests {
               <li><a href="text/first.xhtml#two">Second chapter</a><ol>
                 <li><a href="text/first.xhtml#part">Subsection</a></li>
               </ol></li>
-              <li><a href="text/last.xhtml">Last chapter</a></li>
+              <li><a href="text/last.xhtml#third">Third chapter</a></li>
+              <li><a href="text/last.xhtml#last">Last chapter</a></li>
               </ol></nav></body></html>"#,
             ),
             (
@@ -980,7 +1024,9 @@ mod tests {
             ),
             (
                 "text/last.xhtml",
-                "<html><body><p>Last paragraph.</p></body></html>",
+                r#"<html><body><h3>Continued discussion</h3><p>Second chapter conclusion.</p>
+                 <h2><span id="third">Third chapter</span></h2><p>Third paragraph.</p>
+                 <h2 id="last">Last chapter</h2><p>Last paragraph.</p></body></html>"#,
             ),
             (
                 "styles/book.css",
@@ -1000,7 +1046,7 @@ mod tests {
         let book = open_path(&state, &file).unwrap();
         let (view, initial) = BrowserView::new(state.session.lock().unwrap().as_mut().unwrap(), 1);
         assert_eq!(book.chapters.len(), 2);
-        assert_eq!(view.sections.len(), 3);
+        assert_eq!(view.sections.len(), 5);
         assert_eq!(initial, 2);
         let read = |route| {
             String::from_utf8(
@@ -1030,7 +1076,20 @@ mod tests {
         assert!(second.contains(r##"href="/key/chapter/1?toc=toc%2D1%2D0#book-anchor-part""##));
         assert!(second.contains("#book-text :where(p,div,blockquote,figure,figcaption,aside,section).verse{margin-left:.5in;line-height:120%;}"));
         assert!(!second.contains("example.png"));
-        assert!(read("chapter/2").contains("Last paragraph."));
+        let continuation = read("chapter/2");
+        assert!(continuation.contains("<h1>Second chapter</h1>"));
+        assert!(continuation.contains("Second chapter conclusion."));
+        assert!(!continuation.contains("<h1>Third chapter</h1>"));
+        assert!(!continuation.contains("Third paragraph."));
+        assert!(continuation.contains(r##"href="/key/chapter/3?toc=toc%2D2#book-anchor-third""##));
+
+        let third = read("chapter/3?toc=toc-2");
+        assert_eq!(read("chapter/2?toc=toc-2"), third);
+        assert!(third.contains(r#"<h1><span id="book-anchor-third">Third chapter</span></h1>"#));
+        assert!(third.contains("Third paragraph."));
+        assert!(!third.contains("Second chapter conclusion."));
+        assert!(third.contains("aria-current=\"location\">Third chapter"));
+        assert!(read("chapter/4").contains("Last paragraph."));
     }
 
     #[test]
