@@ -1,4 +1,5 @@
 use super::*;
+mod outline;
 mod typography;
 
 use std::{borrow::Cow, fmt::Write as _, io::Write, ops::Range, sync::Arc};
@@ -94,6 +95,7 @@ struct Section {
     chapter: Chapter,
     range: Option<Range<usize>>,
     leading_heading: bool,
+    outline: Vec<outline::Heading>,
 }
 
 impl BrowserView {
@@ -104,6 +106,7 @@ impl BrowserView {
         };
         let mut page = 0;
         let mut remaining = 32 * 1024 * 1024;
+        let mut outline_remaining = 32 * 1024 * 1024;
         let mut top_level = HashMap::<_, Vec<_>>::new();
         for entry in &session.view_toc {
             if let Some(spine) = entry.chapter {
@@ -123,19 +126,22 @@ impl BrowserView {
                 && chapter.end_fragment.is_empty()
                 && (candidates.len() > 1
                     || candidates.iter().any(|entry| !entry.fragment.is_empty()));
+            let budget = if eligible {
+                &mut remaining
+            } else {
+                &mut outline_remaining
+            };
             let source = match &mut session.book {
-                SessionBook::Epub(book) | SessionBook::Kindle { book, .. } if eligible => {
-                    epub::read(
-                        &mut book.archive,
-                        &chapter.path,
-                        remaining.min(8 * 1024 * 1024),
-                    )
-                    .ok()
-                    .and_then(|bytes| {
-                        remaining -= bytes.len() as u64;
-                        String::from_utf8(bytes).ok()
-                    })
-                }
+                SessionBook::Epub(book) | SessionBook::Kindle { book, .. } => epub::read(
+                    &mut book.archive,
+                    &chapter.path,
+                    (*budget).min(8 * 1024 * 1024),
+                )
+                .ok()
+                .and_then(|bytes| {
+                    *budget -= bytes.len() as u64;
+                    String::from_utf8(bytes).ok()
+                }),
                 _ => None,
             };
             let doc = source
@@ -157,7 +163,7 @@ impl BrowserView {
                         anchors.entry(anchor).or_insert(node);
                     }
                 }
-                for entry in candidates {
+                for entry in candidates.into_iter().filter(|_| eligible) {
                     let node = if entry.fragment.is_empty() {
                         body
                     } else if let Some(node) = anchors.get(entry.fragment.as_str()) {
@@ -209,6 +215,7 @@ impl BrowserView {
                         },
                         range: Some(body.range().start..cuts[0].0),
                         leading_heading: false,
+                        outline: Vec::new(),
                     });
                 }
                 for (position, (offset, entry, heading)) in cuts.iter().enumerate() {
@@ -228,6 +235,7 @@ impl BrowserView {
                         },
                         range: Some(start..end),
                         leading_heading: *heading && begins_at_anchor,
+                        outline: Vec::new(),
                     });
                 }
             } else {
@@ -236,12 +244,23 @@ impl BrowserView {
                     chapter,
                     range: None,
                     leading_heading: false,
+                    outline: Vec::new(),
                 });
-                cuts.clear();
+            }
+
+            if let Some(body) = body {
+                let identifiers = anchors.keys().map(|id| id.to_string()).collect();
+                let chapter_starts = cuts.iter().map(|(offset, _, _)| *offset).collect();
+                outline::collect(
+                    body,
+                    &mut view.sections[first..],
+                    &chapter_starts,
+                    identifiers,
+                );
             }
 
             let mut fragments = HashMap::new();
-            if !cuts.is_empty() {
+            if has_prefix || cuts.len() > 1 {
                 for (anchor, node) in anchors {
                     let partition =
                         cuts.partition_point(|(offset, _, _)| *offset <= node.range().start);
@@ -267,6 +286,7 @@ impl BrowserView {
             }
         }
         remap(&mut view.toc, &targets);
+        outline::attach(&mut view.toc, &view.sections);
         (view, page)
     }
 }
@@ -534,6 +554,7 @@ fn content(
     } else {
         excerpt(&source, chapter)?
     };
+    let source = outline::with_anchors(source, &section.outline);
     let toc = render_toc(
         key,
         &view.toc,
@@ -547,7 +568,7 @@ fn content(
             index..total,
             &title,
             section,
-            source,
+            &source,
             &toc,
             &typography,
         )
@@ -569,6 +590,12 @@ fn excerpt<'a>(source: &'a str, chapter: &Chapter) -> Result<&'a str, String> {
             Ok(source)
         };
     };
+    source
+        .get(range_in_body(body, chapter)?)
+        .ok_or_else(|| "子书的正文范围无效".into())
+}
+
+fn range_in_body(body: roxmltree::Node<'_, '_>, chapter: &Chapter) -> Result<Range<usize>, String> {
     let offset = |fragment: &str, default| {
         if fragment.is_empty() {
             return Ok(default);
@@ -584,9 +611,7 @@ fn excerpt<'a>(source: &'a str, chapter: &Chapter) -> Result<&'a str, String> {
     };
     let start = offset(&chapter.start_fragment, body.range().start)?;
     let end = offset(&chapter.end_fragment, body.range().end)?;
-    source
-        .get(start..end)
-        .ok_or_else(|| "子书的正文范围无效".into())
+    Ok(start..end)
 }
 
 const BOOK_ANCHOR_PREFIX: &str = "book-anchor-";
@@ -633,6 +658,9 @@ fn render_toc(
 fn toc_ancestors<'a>(tree: &'a [TocEntry], current: &str, expanded: &mut HashSet<&'a str>) -> bool {
     tree.iter().any(|entry| {
         if entry.id == current {
+            if !entry.children.is_empty() {
+                expanded.insert(entry.id.as_str());
+            }
             true
         } else if toc_ancestors(&entry.children, current, expanded) {
             expanded.insert(entry.id.as_str());
@@ -1020,7 +1048,8 @@ mod tests {
               <h2><a id="two"></a><span>Chapter two</span></h2>
               <p class="verse">One short line.</p><p class="verse">Another short line.</p>
               <aside epub:type="epigraph"><blockquote>Quoted words.</blockquote></aside>
-              <h3 id="part">Subsection</h3><p>Second paragraph.</p></body></html>"#,
+              <h3 id="part">Subsection</h3><p>Second paragraph.</p>
+              <h4>Subsection detail</h4></body></html>"#,
             ),
             (
                 "text/last.xhtml",
@@ -1048,7 +1077,15 @@ mod tests {
         assert_eq!(book.chapters.len(), 2);
         assert_eq!(view.sections.len(), 5);
         assert_eq!(initial, 2);
-        let read = |route| {
+        let children = &view.toc[1].children;
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].id, "toc-1-0");
+        assert_eq!(children[0].children[0].title, "Subsection detail");
+        let continued = &children[1];
+        assert_eq!(continued.title, "Continued discussion");
+        assert_eq!(continued.chapter, Some(2));
+        assert!(view.toc[2].children.is_empty());
+        let read = |route: &str| {
             String::from_utf8(
                 super::content(
                     state.session.lock().unwrap().as_mut().unwrap(),
@@ -1079,6 +1116,21 @@ mod tests {
         let continuation = read("chapter/2");
         assert!(continuation.contains("<h1>Second chapter</h1>"));
         assert!(continuation.contains("Second chapter conclusion."));
+        let section_link = format!(
+            "/key/chapter/2?toc={}#book-anchor-{}",
+            text_book::encode_path(&continued.id),
+            text_book::encode_path(&continued.fragment),
+        );
+        assert!(second.contains(&section_link));
+        assert!(continuation.contains(&format!(
+            "<span id=\"book-anchor-{}\"></span><h3>Continued discussion</h3>",
+            continued.fragment,
+        )));
+        let jump = read(&format!(
+            "chapter/2?toc={}",
+            text_book::encode_path(&continued.id)
+        ));
+        assert!(jump.contains(r#"aria-current="location">Continued discussion"#));
         assert!(!continuation.contains("<h1>Third chapter</h1>"));
         assert!(!continuation.contains("Third paragraph."));
         assert!(continuation.contains(r##"href="/key/chapter/3?toc=toc%2D2#book-anchor-third""##));
@@ -1110,6 +1162,7 @@ mod tests {
                 chapter: chapter.clone(),
                 range: None,
                 leading_heading: false,
+                outline: Vec::new(),
             },
             excerpt(source, &chapter).unwrap(),
             "",
