@@ -1,26 +1,86 @@
 use super::*;
 mod typography;
 
-use std::{
-    borrow::Cow,
-    fmt::Write as _,
-    ops::Range,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{borrow::Cow, fmt::Write as _, io::Write, ops::Range, sync::Arc};
 use tauri_plugin_opener::OpenerExt;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-#[derive(Default)]
-pub struct State(Mutex<Option<Lease>>);
+const PORT: u16 = 1439;
 
-struct Lease(Arc<AtomicBool>);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+#[derive(Default)]
+pub struct State(Arc<Mutex<Service>>);
+
+#[derive(Default)]
+struct Service {
+    host: Option<String>,
+    share: Option<Share>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Link {
+    key: uuid::Uuid,
+    book_id: String,
+    part_id: Option<String>,
+}
+
+struct Share {
+    link: Link,
+    session: Session,
+    view: BrowserView,
+}
+
+impl Link {
+    fn read(path: &Path) -> Result<Option<Self>, String> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let parent = path.parent().ok_or("共读设置目录无效")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        serde_json::to_writer(file.as_file_mut(), self).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        file.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn matches(&self, book_id: &str, part_id: Option<&str>) -> bool {
+        self.book_id == book_id && self.part_id.as_deref() == part_id
+    }
+}
+
+fn share_path(reader: &ReaderState) -> PathBuf {
+    reader.storage.with_file_name("browser-reading.json")
+}
+
+impl Share {
+    fn open(reader: &ReaderState, link: Link, index: usize) -> Result<(Self, usize), String> {
+        let library = reader.library.lock().map_err(|e| e.to_string())?.clone();
+        let recent = library
+            .recent
+            .iter()
+            .find(|book| book.id == link.book_id)
+            .ok_or("共读书籍已移出书库")?;
+        let path = Path::new(&recent.path);
+        let mut session = load_session(path, Kind::from_path(path)?, link.book_id.clone())?;
+        make_opened(&mut session, &library, link.part_id.as_deref())?;
+        if session.view_chapters.is_empty() {
+            return Err("这本书没有可共读的章节".into());
+        }
+        let (view, index) = BrowserView::new(&mut session, index);
+        Ok((
+            Self {
+                link,
+                session,
+                view,
+            },
+            index,
+        ))
     }
 }
 
@@ -178,85 +238,133 @@ impl BrowserView {
     }
 }
 
+fn ensure_listener(state: &State, service: &mut Service, port: u16) -> Result<String, String> {
+    if let Some(host) = &service.host {
+        return Ok(host.clone());
+    }
+    let server = Server::http(("127.0.0.1", port))
+        .map_err(|e| format!("无法监听本机共读端口 {port}：{e}"))?;
+    let host = server.server_addr().to_string();
+    let address = host.clone();
+    let state = state.0.clone();
+    std::thread::Builder::new()
+        .name("leaf-browser-reading".into())
+        .spawn(move || {
+            for request in server.incoming_requests() {
+                reply(request, &state, &address);
+            }
+            if let Ok(mut service) = state.lock() {
+                service.host = None;
+            }
+        })
+        .map_err(|e| format!("无法启动本地共读：{e}"))?;
+    service.host = Some(host.clone());
+    Ok(host)
+}
+
+fn browser_port() -> Result<u16, String> {
+    match std::env::var("LEAF_BROWSER_PORT") {
+        Ok(port) => port.parse().map_err(|_| "共读端口配置无效".into()),
+        Err(std::env::VarError::NotPresent) => Ok(PORT),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn restored_share(reader: &ReaderState) -> Result<Option<Share>, String> {
+    Link::read(&share_path(reader))?
+        .map(|link| Share::open(reader, link, 0).map(|(share, _)| share))
+        .transpose()
+}
+
+pub(super) fn resume(app: &tauri::AppHandle) {
+    let reader = app.state::<ReaderState>();
+    let state = app.state::<State>();
+    let restore = || -> Result<(), String> {
+        let mut service = state.0.lock().map_err(|e| e.to_string())?;
+        if service.share.is_none() {
+            if let Some(share) = restored_share(&reader)? {
+                ensure_listener(&state, &mut service, browser_port()?)?;
+                service.share = Some(share);
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = restore() {
+        eprintln!("无法恢复浏览器共读：{error}");
+    }
+}
+
 #[tauri::command]
 pub async fn open_browser_reading(
     app: tauri::AppHandle,
     token: String,
     index: usize,
 ) -> Result<(), String> {
-    let reader = app.clone();
-    let reading_token = token.clone();
-    let (view, index) = tauri::async_runtime::spawn_blocking(move || {
-        let state = reader.state::<ReaderState>();
-        let mut active = state.session.lock().map_err(|e| e.to_string())?;
-        let session = active
-            .as_mut()
-            .filter(|s| s.token == reading_token && index < s.view_chapters.len())
-            .ok_or("当前没有可共读的章节")?;
-        Ok::<_, String>(BrowserView::new(session, index))
+    tauri::async_runtime::spawn_blocking(move || {
+        let reader = app.state::<ReaderState>();
+        let (book_id, part_id) = {
+            let active = reader.session.lock().map_err(|e| e.to_string())?;
+            let session = active
+                .as_ref()
+                .filter(|s| s.token == token && index < s.view_chapters.len())
+                .ok_or("当前没有可共读的章节")?;
+            (session.id.clone(), session.part_id.clone())
+        };
+        let path = share_path(&reader);
+        let state = app.state::<State>();
+        let mut service = state.0.lock().map_err(|e| e.to_string())?;
+        let saved = Link::read(&path).ok().flatten();
+        let link = saved
+            .filter(|link| link.matches(&book_id, part_id.as_deref()))
+            .unwrap_or_else(|| Link {
+                key: uuid::Uuid::new_v4(),
+                book_id,
+                part_id,
+            });
+        let (share, page) = Share::open(&reader, link, index)?;
+        let host = ensure_listener(&state, &mut service, browser_port()?)?;
+        let url = format!("http://{host}/{}/chapter/{page}", share.link.key.simple());
+        share.link.save(&path)?;
+        service.share = Some(share);
+        drop(service);
+        app.opener()
+            .open_url(&url, None::<&str>)
+            .map_err(|_| "无法在浏览器中打开当前章节".into())
     })
     .await
-    .map_err(|e| e.to_string())??;
-    let server = Server::http(("127.0.0.1", 0)).map_err(|_| "无法启动本地共读页面")?;
-    let host = server.server_addr().to_string();
-    let key = uuid::Uuid::new_v4().simple().to_string();
-    let url = format!("http://{host}/{key}/chapter/{index}");
-    let enabled = Arc::new(AtomicBool::new(true));
-    let running = enabled.clone();
-    let state = app.state::<State>();
-    let mut lease = state.0.lock().map_err(|e| e.to_string())?;
-    let reader = app.clone();
-    std::thread::Builder::new()
-        .name("leaf-browser-reading".into())
-        .spawn(move || {
-            while running.load(Ordering::Acquire) && session_exists(&reader, &token) {
-                match server.recv_timeout(Duration::from_millis(300)) {
-                    Ok(Some(request)) => reply(
-                        request,
-                        &reader.state::<ReaderState>(),
-                        &host,
-                        &key,
-                        &token,
-                        &view,
-                        &running,
-                    ),
-                    Ok(None) => {}
-                    Err(_) => break,
-                }
-            }
-        })
-        .map_err(|_| "无法启动本地共读页面")?;
+    .map_err(|e| e.to_string())?
+}
 
-    *lease = Some(Lease(enabled));
-    if app.opener().open_url(&url, None::<&str>).is_err() {
-        *lease = None;
-        return Err("无法在浏览器中打开当前章节".into());
+#[tauri::command]
+pub(super) fn stop_browser_reading(
+    state: tauri::State<State>,
+    reader: tauri::State<ReaderState>,
+) -> Result<(), String> {
+    let mut service = state.0.lock().map_err(|e| e.to_string())?;
+    match fs::remove_file(share_path(&reader)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
+    service.share = None;
     Ok(())
 }
 
 #[tauri::command]
-pub fn stop_browser_reading(state: tauri::State<State>) -> Result<(), String> {
-    *state.0.lock().map_err(|e| e.to_string())? = None;
-    Ok(())
+pub fn is_browser_reading(
+    state: tauri::State<State>,
+    book_id: String,
+    part_id: Option<String>,
+) -> bool {
+    state.0.lock().is_ok_and(|service| {
+        service
+            .share
+            .as_ref()
+            .is_some_and(|share| share.link.matches(&book_id, part_id.as_deref()))
+    })
 }
 
-fn session_exists(app: &tauri::AppHandle, token: &str) -> bool {
-    app.state::<ReaderState>()
-        .session
-        .lock()
-        .is_ok_and(|active| active.as_ref().is_some_and(|s| s.token == token))
-}
-
-fn reply(
-    request: Request,
-    state: &ReaderState,
-    host: &str,
-    key: &str,
-    token: &str,
-    view: &BrowserView,
-    running: &AtomicBool,
-) {
+fn reply(request: Request, state: &Mutex<Service>, host: &str) {
     let header = |name: &'static str| {
         request
             .headers()
@@ -264,14 +372,30 @@ fn reply(
             .find(|h| h.field.equiv(name))
             .map(|h| h.value.as_str())
     };
-    let base = format!("/{key}/");
-    let route = request.url().strip_prefix(&base);
+    let mut key = String::new();
     let content = if request.method() == &Method::Get
         && header("Host") == Some(host)
         && header("Sec-Fetch-Site") != Some("cross-site")
-        && running.load(Ordering::Acquire)
     {
-        route.and_then(|route| content(state, token, key, route, view).ok())
+        request
+            .url()
+            .strip_prefix('/')
+            .and_then(|url| url.split_once('/'))
+            .and_then(|(requested_key, route)| {
+                let mut service = state.lock().ok()?;
+                let share = service.share.as_mut()?;
+                if requested_key
+                    != share
+                        .link
+                        .key
+                        .simple()
+                        .encode_lower(&mut uuid::Uuid::encode_buffer())
+                {
+                    return None;
+                }
+                key = requested_key.to_string();
+                content(&mut share.session, &key, route, &share.view).ok()
+            })
     } else {
         None
     };
@@ -300,17 +424,11 @@ fn reply(
 }
 
 fn content(
-    state: &ReaderState,
-    token: &str,
+    session: &mut Session,
     key: &str,
     route: &str,
     view: &BrowserView,
 ) -> Result<(Vec<u8>, &'static str), String> {
-    let mut active = state.session.lock().map_err(|e| e.to_string())?;
-    let session = active
-        .as_mut()
-        .filter(|s| s.token == token)
-        .ok_or("书籍已关闭")?;
     if route == "navigation.js" {
         return Ok((
             include_bytes!("../reading-navigation.js").to_vec(),
@@ -380,7 +498,6 @@ fn content(
         entry.as_deref(),
         &chapter.start_fragment,
     );
-    drop(active);
     Ok((
         page(
             key,
@@ -658,11 +775,90 @@ mod tests {
         key: &str,
         route: &str,
     ) -> Result<(Vec<u8>, &'static str), String> {
-        let (view, _) = BrowserView::new(
-            state.session.lock().unwrap().as_mut().ok_or("书籍已关闭")?,
-            0,
-        );
-        super::content(state, token, key, route, &view)
+        let mut active = state.session.lock().unwrap();
+        let session = active
+            .as_mut()
+            .filter(|session| session.token == token)
+            .ok_or("书籍已关闭")?;
+        let (view, _) = BrowserView::new(session, 0);
+        super::content(session, key, route, &view)
+    }
+
+    #[test]
+    fn existing_url_reloads_after_restart_without_opening_a_desktop_book() {
+        use std::{
+            io::{Read, Write as _},
+            net::{SocketAddr, TcpStream},
+            time::Duration,
+        };
+
+        fn request(server: Server, share: Share, route: &str) -> String {
+            let address = server.server_addr().to_ip().unwrap();
+            let task = std::thread::spawn(move || {
+                let service = Mutex::new(Service {
+                    host: Some(address.to_string()),
+                    share: Some(share),
+                });
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                reply(request, &service, &address.to_string());
+            });
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "GET {route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            task.join().unwrap();
+            response
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Book.md");
+        fs::write(
+            &source,
+            "# 第一章\n\nFirst paragraph.\n\n# 第二章\n\nSecond paragraph.",
+        )
+        .unwrap();
+        let mut reader = ReaderState {
+            session: Mutex::new(None),
+            library: Mutex::new(Library::default()),
+            storage: dir.path().join("library.json"),
+        };
+        let book = open_path(&reader, &source).unwrap();
+        let link = Link {
+            key: uuid::Uuid::new_v4(),
+            book_id: book.id,
+            part_id: None,
+        };
+        let route = format!("/{}/chapter/1", link.key.simple());
+        link.save(&share_path(&reader)).unwrap();
+
+        let (share, _) = Share::open(&reader, link, 0).unwrap();
+        let first_server = Server::http(("127.0.0.1", 0)).unwrap();
+        let address: SocketAddr = first_server.server_addr().to_ip().unwrap();
+        let first = request(first_server, share, &route);
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(first.contains("Second paragraph."));
+
+        let library = fs::read(&reader.storage).unwrap();
+        reader.session = Mutex::new(None);
+        reader.library = Mutex::new(serde_json::from_slice(&library).unwrap());
+        let restored = restored_share(&reader).unwrap().unwrap();
+        let second_server = Server::http(address).unwrap();
+        assert_eq!(second_server.server_addr().to_ip(), Some(address));
+        let second = request(second_server, restored, &route);
+        assert!(second.starts_with("HTTP/1.1 200"));
+        assert!(second.contains("Second paragraph."));
+        assert!(reader.session.lock().unwrap().is_none());
+        assert_eq!(fs::read(&reader.storage).unwrap(), library);
     }
 
     #[test]
@@ -808,9 +1004,14 @@ mod tests {
         assert_eq!(initial, 2);
         let read = |route| {
             String::from_utf8(
-                super::content(&state, &book.token, "key", route, &view)
-                    .unwrap()
-                    .0,
+                super::content(
+                    state.session.lock().unwrap().as_mut().unwrap(),
+                    "key",
+                    route,
+                    &view,
+                )
+                .unwrap()
+                .0,
             )
             .unwrap()
         };

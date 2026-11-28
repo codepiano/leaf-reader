@@ -445,6 +445,7 @@ export async function mockDesktop(
               save(s);
               return;
             }
+            if (command === "is_browser_reading") return false;
             if (command === "close_book") {
               active = null;
               return;

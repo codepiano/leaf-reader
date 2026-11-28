@@ -750,6 +750,11 @@ async function presentBook(opened: Book) {
     }
     return;
   }
+  browserReading = await invoke<boolean>("is_browser_reading", {
+    bookId: opened.id,
+    partId: opened.part_id,
+  }).catch(() => false);
+  updateBrowserReading();
   tocTree.render(book, navigateFromToc, openPartFromToc);
   await renderFlow(chapter, fraction);
 }

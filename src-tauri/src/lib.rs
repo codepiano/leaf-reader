@@ -370,6 +370,31 @@ fn make_opened(
             .unwrap_or_default(),
     })
 }
+fn load_session(path: &Path, kind: Kind, id: String) -> Result<Session, String> {
+    let book = match kind {
+        Kind::Epub => SessionBook::Epub(Box::new(Book::open(path)?)),
+        Kind::Kindle => {
+            let (book, temporary) = kindle::open(path)?;
+            SessionBook::Kindle {
+                book: Box::new(book),
+                _temporary: temporary,
+            }
+        }
+        Kind::Pdf => SessionBook::Pdf(pdf::Pdf::open(path)?),
+        Kind::Comic => SessionBook::Comic(comic::Comic::open(path)?),
+        _ => SessionBook::Text(TextBook::open(path, kind)?),
+    };
+    Ok(Session {
+        token: String::new(),
+        id,
+        book,
+        view_chapters: Vec::new(),
+        view_toc: Vec::new(),
+        progress_weights: Vec::new(),
+        part_id: None,
+    })
+}
+
 fn open_scoped(state: &ReaderState, path: &Path, part_id: Option<&str>) -> Result<Opened, String> {
     open_scoped_from(state, path, part_id, None)
 }
@@ -384,23 +409,12 @@ fn open_scoped_from(
         .canonicalize()
         .map_err(|_| "文件已移动或无法访问，请重新打开".to_string())?;
     let kind = Kind::from_path(&canonical)?;
-    let book = match kind {
-        Kind::Epub => SessionBook::Epub(Box::new(Book::open(&canonical)?)),
-        Kind::Kindle => {
-            let (book, temporary) = kindle::open(&canonical)?;
-            SessionBook::Kindle {
-                book: Box::new(book),
-                _temporary: temporary,
-            }
-        }
-        Kind::Pdf => SessionBook::Pdf(pdf::Pdf::open(&canonical)?),
-        Kind::Comic => SessionBook::Comic(comic::Comic::open(&canonical)?),
-        _ => SessionBook::Text(TextBook::open(&canonical, kind)?),
-    };
     let path = canonical.to_string_lossy().to_string();
     let mut hash = DefaultHasher::new();
     path.hash(&mut hash);
     let id = format!("{:x}", hash.finish());
+    let mut session = load_session(&canonical, kind, id.clone())?;
+    let book = &session.book;
     let mut library = state.library.lock().map_err(|e| e.to_string())?;
     let mut next = library.clone();
     // An explicit import of a previously read file changes its location, not its reading identity.
@@ -491,7 +505,7 @@ fn open_scoped_from(
         }
     }
     let old = next.recent.iter().find(|r| r.id == id).cloned();
-    let (title, author, chapters) = match &book {
+    let (title, author, chapters) = match book {
         SessionBook::Epub(book) | SessionBook::Kindle { book, .. } => {
             (book.title.clone(), book.author.clone(), book.chapters.len())
         }
@@ -537,15 +551,6 @@ fn open_scoped_from(
             .reading_status
             .get_or_insert(ReadingStatus::Reading);
     }
-    let mut session = Session {
-        token: String::new(),
-        id,
-        book,
-        view_chapters: Vec::new(),
-        view_toc: Vec::new(),
-        progress_weights: Vec::new(),
-        part_id: None,
-    };
     let opened = make_opened(&mut session, &next, part_id)?;
     persist(state, &next)?;
     *library = next;
@@ -1152,6 +1157,8 @@ pub fn run() {
                 library: Mutex::new(library),
                 storage,
             });
+            let browser = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || browser_reading::resume(&browser));
             Ok(())
         })
         .register_asynchronous_uri_scheme_protocol("epub", |ctx, request, responder| {
@@ -1193,6 +1200,7 @@ pub fn run() {
             open_demo,
             browser_reading::open_browser_reading,
             browser_reading::stop_browser_reading,
+            browser_reading::is_browser_reading,
             pdf::read_pdf_range,
             pdf::set_pdf_pages,
             list_recent,
