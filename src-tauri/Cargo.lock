@@ -1960,11 +1960,12 @@ dependencies = [
 
 [[package]]
 name = "leaf-reader"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "ammonia",
  "base64 0.23.1",
  "cc",
+ "cssparser 0.37.0",
  "percent-encoding",
  "pulldown-cmark",
  "reqwest",

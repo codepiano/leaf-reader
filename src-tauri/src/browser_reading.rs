@@ -1,7 +1,10 @@
 use super::*;
+mod typography;
+
 use std::{
     borrow::Cow,
     fmt::Write as _,
+    ops::Range,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -21,20 +24,179 @@ impl Drop for Lease {
     }
 }
 
+struct BrowserView {
+    sections: Vec<Section>,
+    toc: Vec<TocEntry>,
+}
+
+struct Section {
+    spine: usize,
+    chapter: Chapter,
+    range: Option<Range<usize>>,
+    leading_heading: bool,
+}
+
+impl BrowserView {
+    fn new(session: &mut Session, initial: usize) -> (Self, usize) {
+        let mut view = Self {
+            sections: Vec::new(),
+            toc: session.view_toc.clone(),
+        };
+        let mut page = 0;
+        let mut remaining = 32 * 1024 * 1024;
+        let mut top_level = HashMap::<_, Vec<_>>::new();
+        for entry in &session.view_toc {
+            if let Some(spine) = entry.chapter {
+                top_level.entry(spine).or_default().push(entry);
+            }
+        }
+        let mut targets = Vec::with_capacity(session.view_chapters.len());
+        for spine in 0..session.view_chapters.len() {
+            let chapter = session.view_chapters[spine].clone();
+            let first = view.sections.len();
+            if spine == initial {
+                page = first;
+            }
+            let candidates = top_level.remove(&spine).unwrap_or_default();
+            // Nested TOC entries remain in-page links. Collection bounds are already explicit.
+            let eligible = chapter.start_fragment.is_empty()
+                && chapter.end_fragment.is_empty()
+                && candidates.len() > 1;
+            let source = match &mut session.book {
+                SessionBook::Epub(book) | SessionBook::Kindle { book, .. } if eligible => {
+                    epub::read(
+                        &mut book.archive,
+                        &chapter.path,
+                        remaining.min(8 * 1024 * 1024),
+                    )
+                    .ok()
+                    .and_then(|bytes| {
+                        remaining -= bytes.len() as u64;
+                        String::from_utf8(bytes).ok()
+                    })
+                }
+                _ => None,
+            };
+            let doc = source
+                .as_deref()
+                .and_then(|source| epub::parse_xml(source).ok());
+            let body = doc
+                .as_ref()
+                .and_then(|doc| doc.descendants().find(|n| n.has_tag_name("body")));
+            let mut anchors = HashMap::new();
+            let mut cuts = Vec::new();
+            if let Some(body) = body {
+                for node in body.descendants().filter(|node| node.is_element()) {
+                    for anchor in node
+                        .attribute("id")
+                        .into_iter()
+                        .chain(node.attribute("name"))
+                        .chain(node.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+                    {
+                        anchors.entry(anchor).or_insert(node);
+                    }
+                }
+                for entry in candidates {
+                    let node = if entry.fragment.is_empty() {
+                        body
+                    } else if let Some(node) = anchors.get(entry.fragment.as_str()) {
+                        // Calibre and other exporters often put the anchor inside the heading.
+                        node.ancestors()
+                            .take_while(|n| *n != body)
+                            .find(|n| {
+                                matches!(
+                                    n.tag_name().name(),
+                                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                                )
+                            })
+                            .unwrap_or(*node)
+                    } else {
+                        continue;
+                    };
+                    let heading = matches!(
+                        node.tag_name().name(),
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    );
+                    cuts.push((node.range().start, entry, heading));
+                }
+                cuts.sort_by_key(|(offset, _, _)| *offset);
+                cuts.dedup_by_key(|(offset, _, _)| *offset);
+            }
+            if let Some(body) = body.filter(|_| cuts.len() > 1) {
+                for (position, (offset, entry, heading)) in cuts.iter().enumerate() {
+                    let start = if position == 0 {
+                        body.range().start
+                    } else {
+                        *offset
+                    };
+                    let end = cuts.get(position + 1).map_or(body.range().end, |cut| cut.0);
+                    view.sections.push(Section {
+                        spine,
+                        chapter: Chapter {
+                            title: entry.title.clone(),
+                            start_fragment: entry.fragment.clone(),
+                            ..chapter.clone()
+                        },
+                        range: Some(start..end),
+                        leading_heading: *heading && position > 0,
+                    });
+                }
+            } else {
+                view.sections.push(Section {
+                    spine,
+                    chapter,
+                    range: None,
+                    leading_heading: false,
+                });
+                cuts.clear();
+            }
+
+            let mut fragments = HashMap::new();
+            if !cuts.is_empty() {
+                for (anchor, node) in anchors {
+                    let target = cuts
+                        .partition_point(|(offset, _, _)| *offset <= node.range().start)
+                        .saturating_sub(1);
+                    if target > 0 {
+                        fragments.insert(anchor.to_string(), first + target);
+                    }
+                }
+            }
+            targets.push((first, fragments));
+        }
+        fn remap(entries: &mut [TocEntry], targets: &[(usize, HashMap<String, usize>)]) {
+            for entry in entries {
+                if let Some((first, fragments)) = entry.chapter.and_then(|spine| targets.get(spine))
+                {
+                    entry.chapter = Some(fragments.get(&entry.fragment).copied().unwrap_or(*first));
+                }
+                remap(&mut entry.children, targets);
+            }
+        }
+        remap(&mut view.toc, &targets);
+        (view, page)
+    }
+}
+
 #[tauri::command]
-pub fn open_browser_reading(
+pub async fn open_browser_reading(
     app: tauri::AppHandle,
     token: String,
     index: usize,
 ) -> Result<(), String> {
-    {
-        let state = app.state::<ReaderState>();
-        let active = state.session.lock().map_err(|e| e.to_string())?;
-        active
-            .as_ref()
-            .filter(|s| s.token == token && index < s.view_chapters.len())
+    let reader = app.clone();
+    let reading_token = token.clone();
+    let (view, index) = tauri::async_runtime::spawn_blocking(move || {
+        let state = reader.state::<ReaderState>();
+        let mut active = state.session.lock().map_err(|e| e.to_string())?;
+        let session = active
+            .as_mut()
+            .filter(|s| s.token == reading_token && index < s.view_chapters.len())
             .ok_or("当前没有可共读的章节")?;
-    }
+        Ok::<_, String>(BrowserView::new(session, index))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let server = Server::http(("127.0.0.1", 0)).map_err(|_| "无法启动本地共读页面")?;
     let host = server.server_addr().to_string();
     let key = uuid::Uuid::new_v4().simple().to_string();
@@ -55,6 +217,7 @@ pub fn open_browser_reading(
                         &host,
                         &key,
                         &token,
+                        &view,
                         &running,
                     ),
                     Ok(None) => {}
@@ -91,6 +254,7 @@ fn reply(
     host: &str,
     key: &str,
     token: &str,
+    view: &BrowserView,
     running: &AtomicBool,
 ) {
     let header = |name: &'static str| {
@@ -107,7 +271,7 @@ fn reply(
         && header("Sec-Fetch-Site") != Some("cross-site")
         && running.load(Ordering::Acquire)
     {
-        route.and_then(|route| content(state, token, key, route).ok())
+        route.and_then(|route| content(state, token, key, route, view).ok())
     } else {
         None
     };
@@ -140,6 +304,7 @@ fn content(
     token: &str,
     key: &str,
     route: &str,
+    view: &BrowserView,
 ) -> Result<(Vec<u8>, &'static str), String> {
     let mut active = state.session.lock().map_err(|e| e.to_string())?;
     let session = active
@@ -187,30 +352,46 @@ fn content(
         .strip_prefix("chapter/")
         .and_then(|i| i.parse().ok())
         .ok_or("章节不存在")?;
-    let chapter = session
-        .view_chapters
-        .get(index)
-        .ok_or("章节不存在")?
-        .clone();
+    let section = view.sections.get(index).ok_or("章节不存在")?;
+    let chapter = &section.chapter;
     let title = match &session.book {
         SessionBook::Epub(book) | SessionBook::Kindle { book, .. } => &book.title,
         SessionBook::Text(book) => &book.title,
         SessionBook::Pdf(_) | SessionBook::Comic(_) => return Err("分页图书不支持共读".into()),
     }
     .clone();
-    let total = session.view_chapters.len();
-    let source = read_chapter(session, index)?;
-    let source = excerpt(&source, &chapter)?;
+    let total = view.sections.len();
+    let source = read_chapter(session, section.spine)?;
+    let typography = match &mut session.book {
+        SessionBook::Epub(book) | SessionBook::Kindle { book, .. } => {
+            typography::from_book(book, &chapter.path, &source)
+        }
+        _ => String::new(),
+    };
+    let source = if let Some(range) = &section.range {
+        source.get(range.clone()).ok_or("章节范围无效")?
+    } else {
+        excerpt(&source, chapter)?
+    };
     let toc = render_toc(
         key,
-        &session.view_toc,
+        &view.toc,
         index,
         entry.as_deref(),
         &chapter.start_fragment,
     );
     drop(active);
     Ok((
-        page(key, index, total, &title, &chapter, source, &toc).into_bytes(),
+        page(
+            key,
+            index..total,
+            &title,
+            section,
+            source,
+            &toc,
+            &typography,
+        )
+        .into_bytes(),
         "text/html; charset=utf-8",
     ))
 }
@@ -363,17 +544,21 @@ fn write_toc_entries(
 
 fn page(
     key: &str,
-    index: usize,
-    total: usize,
+    pages: Range<usize>,
     title: &str,
-    chapter: &Chapter,
+    section: &Section,
     source: &str,
     toc: &str,
+    typography: &str,
 ) -> String {
+    let index = pages.start;
+    let total = pages.end;
+    let chapter = &section.chapter;
     let path = chapter.path.clone();
     let route = format!("/{key}/image/");
     let sanitized = ammonia::Builder::default()
-        .add_generic_attributes(&["class", "id"])
+        .add_generic_attributes(&["class", "id", "epub:type", "role"])
+        .add_tags(&["figure", "figcaption", "section", "aside"])
         .add_tag_attributes("a", &["name"])
         .add_clean_content_tags(&["title", "iframe", "object", "template"])
         .attribute_filter(
@@ -412,14 +597,24 @@ fn page(
         String::new()
     };
     let heading = text_book::escape(&chapter.title);
-    // Keep the original anchor on the page title when it replaces a duplicate heading.
-    let repeated = format!("{heading}</h2>");
-    let (heading_attributes, body) = sanitized
-        .trim_start()
-        .strip_prefix("<h2")
-        .and_then(|element| element.split_once('>'))
-        .and_then(|(attributes, rest)| rest.strip_prefix(&repeated).map(|body| (attributes, body)))
-        .unwrap_or(("", &sanitized));
+    // Use the publisher heading at a split point, keeping its nested anchor or inline markup.
+    let mut page_heading = format!("<h1>{heading}</h1>");
+    let mut body = sanitized.as_str();
+    let leading = sanitized.trim_start();
+    if let Some(level) = leading.strip_prefix("<h").and_then(|value| value.get(..1)) {
+        if matches!(level, "2" | "3" | "4" | "5" | "6") {
+            let start = &leading[3..];
+            let close = format!("</h{level}>");
+            if let Some((attributes, rest)) = start.split_once('>') {
+                if let Some((label, remainder)) = rest.split_once(&close) {
+                    if section.leading_heading || (level == "2" && label == heading) {
+                        page_heading = format!("<h1{attributes}>{label}</h1>");
+                        body = remainder;
+                    }
+                }
+            }
+        }
+    }
     let title = text_book::escape(title);
     let number = index + 1;
     let transcript = include_str!("../reading-transcript.css");
@@ -430,18 +625,21 @@ fn page(
 :root{{color-scheme:light dark;color:#30362f;background:#f6f5f0}}
 @media(prefers-color-scheme:dark){{:root{{color:#d1d8cd;background:#242925}}}}
 body{{box-sizing:border-box;margin:0 auto;padding:2rem 1.5rem 3rem;max-width:48rem;font:1.125rem/1.85 "Songti SC",Georgia,serif;overflow-wrap:anywhere}}
-header,nav,small{{font:0.9rem/1.5 system-ui,sans-serif}}
-header{{border-bottom:1px solid currentColor;padding-bottom:.75rem}}
+body>header,nav,small{{font:0.9rem/1.5 system-ui,sans-serif}}
+body>header{{border-bottom:1px solid currentColor;padding-bottom:.75rem}}
 img{{max-width:100%;height:auto}} pre,table{{overflow:auto;max-width:100%}}
 #chapter-navigation{{display:flex;gap:1rem;justify-content:space-between;align-items:center;border-top:1px solid currentColor;padding-top:1rem}}
 nav a{{color:inherit}} {transcript}
 {directory_styles}
+#book-text :is(blockquote,[epub\:type~="epigraph"],[role="doc-epigraph"]):not(:is(blockquote,[epub\:type~="epigraph"],[role="doc-epigraph"]) *){{margin:1.5em 0;padding-inline-start:1em;border-inline-start:2px solid currentColor}}
+#book-text :is(blockquote,[epub\:type~="epigraph"],[role="doc-epigraph"]) p{{margin-block:.55em}}
+{typography}
 </style>
 <header>{title} · Leaf 共读</header>
 <div class="reading-layout">
 {toc}
 <div class="reading-content">
-<main><article aria-label="{heading}"><h1{heading_attributes}>{heading}</h1>{body}</article></main>
+<main><article aria-label="{heading}">{page_heading}<div id="book-text">{body}</div></article></main>
 <nav id="chapter-navigation" aria-label="章节导航">{prev}<span>第 {number} / {total} 章</span>{next}</nav>
 </div>
 </div>
@@ -453,6 +651,19 @@ nav a{{color:inherit}} {transcript}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn content(
+        state: &ReaderState,
+        token: &str,
+        key: &str,
+        route: &str,
+    ) -> Result<(Vec<u8>, &'static str), String> {
+        let (view, _) = BrowserView::new(
+            state.session.lock().unwrap().as_mut().ok_or("书籍已关闭")?,
+            0,
+        );
+        super::content(state, token, key, route, &view)
+    }
 
     #[test]
     fn coreading_only_serves_requested_section_and_resolves_book_images() {
@@ -532,6 +743,96 @@ mod tests {
     }
 
     #[test]
+    fn coreading_splits_top_level_toc_targets_and_preserves_epigraph_typography() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Book.epub");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&file).unwrap());
+        for (name, source) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="book.opf"/></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><metadata><title>Book</title></metadata><manifest>
+              <item id="toc" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+              <item id="first" href="text/first.xhtml" media-type="application/xhtml+xml"/>
+              <item id="last" href="text/last.xhtml" media-type="application/xhtml+xml"/>
+              <item id="css" href="styles/book.css" media-type="text/css"/>
+              </manifest><spine><itemref idref="first"/><itemref idref="last"/></spine></package>"#,
+            ),
+            (
+                "nav.xhtml",
+                r#"<html><body><nav role="doc-toc"><ol>
+              <li><a href="text/first.xhtml#one">First chapter</a></li>
+              <li><a href="text/first.xhtml#two">Second chapter</a><ol>
+                <li><a href="text/first.xhtml#part">Subsection</a></li>
+              </ol></li>
+              <li><a href="text/last.xhtml">Last chapter</a></li>
+              </ol></nav></body></html>"#,
+            ),
+            (
+                "text/first.xhtml",
+                r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><head>
+              <link rel="stylesheet" href="../styles/book.css" />
+              </head><body><h2 id="one">First chapter</h2><p>First paragraph.</p>
+              <h2><a id="two"></a><span>Chapter two</span></h2>
+              <p class="verse">One short line.</p><p class="verse">Another short line.</p>
+              <aside epub:type="epigraph"><blockquote>Quoted words.</blockquote></aside>
+              <h3 id="part">Subsection</h3><p>Second paragraph.</p></body></html>"#,
+            ),
+            (
+                "text/last.xhtml",
+                "<html><body><p>Last paragraph.</p></body></html>",
+            ),
+            (
+                "styles/book.css",
+                ".verse { margin-left: .5in; line-height: 120%; background: url(example.png) }",
+            ),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(source.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let state = ReaderState {
+            session: Mutex::new(None),
+            library: Mutex::new(Library::default()),
+            storage: dir.path().join("library.json"),
+        };
+        let book = open_path(&state, &file).unwrap();
+        let (view, initial) = BrowserView::new(state.session.lock().unwrap().as_mut().unwrap(), 1);
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(view.sections.len(), 3);
+        assert_eq!(initial, 2);
+        let read = |route| {
+            String::from_utf8(
+                super::content(&state, &book.token, "key", route, &view)
+                    .unwrap()
+                    .0,
+            )
+            .unwrap()
+        };
+        let first = read("chapter/0");
+        assert!(first.contains("First paragraph."));
+        assert!(!first.contains("Second paragraph."));
+        assert!(first.contains(r#"href="/key/chapter/1" rel="next""#));
+
+        let second = read("chapter/1");
+        assert!(!second.contains("First paragraph."));
+        assert!(second.contains(r#"<h1><a id="book-anchor-two" rel="noopener noreferrer"></a><span>Chapter two</span></h1>"#));
+        assert!(second.contains(
+            r#"<aside epub:type="epigraph"><blockquote>Quoted words.</blockquote></aside>"#
+        ));
+        assert!(second.contains(r#"<h3 id="book-anchor-part">Subsection</h3>"#));
+        assert!(second.contains(r##"href="/key/chapter/1?toc=toc%2D1%2D0#book-anchor-part""##));
+        assert!(second.contains("#book-text :where(p,div,blockquote,figure,figcaption,aside,section).verse{margin-left:.5in;line-height:120%;}"));
+        assert!(!second.contains("example.png"));
+        assert!(read("chapter/2").contains("Last paragraph."));
+    }
+
+    #[test]
     fn excerpt_cuts_at_child_book_boundaries_and_sanitizes_active_content() {
         let chapter = Chapter {
             title: "Child".into(),
@@ -542,11 +843,16 @@ mod tests {
         let source = r#"<html><head><title>metadata</title></head><body>before<div><p id="start">keep</p><script>hide-me</script><img src="../pic.jpg" onerror="handler()"/><img src="https://example.invalid/leak.png"/><p id="stop">after</p></div></body></html>"#;
         let html = page(
             "key",
-            0,
-            1,
+            0..1,
             "Root",
-            &chapter,
+            &Section {
+                spine: 0,
+                chapter: chapter.clone(),
+                range: None,
+                leading_heading: false,
+            },
             excerpt(source, &chapter).unwrap(),
+            "",
             "",
         );
         assert!(html.contains("keep"));

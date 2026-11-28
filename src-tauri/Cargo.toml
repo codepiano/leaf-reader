@@ -1,6 +1,6 @@
 [package]
 name = "leaf-reader"
-version = "0.1.16"
+version = "0.1.17"
 description = "A small, local-first EPUB reader"
 edition = "2021"
 
@@ -24,6 +24,7 @@ roxmltree = "0.20"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
+cssparser = { version = "0.37", default-features = false }
 tiny_http = "0.12"
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-opener = "2"
