@@ -6,6 +6,7 @@ pub(super) struct Heading {
     title: String,
     fragment: String,
     generated: bool,
+    opens_document: bool,
 }
 
 pub(super) fn collect(
@@ -25,20 +26,16 @@ pub(super) fn collect(
                 .map(|range| (range, index))
         })
         .collect();
+    let opening_heading = body
+        .descendants()
+        .find(|node| {
+            node.is_text() && node.text().is_some_and(|text| !text.trim().is_empty())
+                || matches!(node.tag_name().name(), "img" | "svg" | "math" | "table")
+        })
+        .and_then(|node| node.ancestors().find(|node| heading_level(*node).is_some()));
     let headings = body
         .descendants()
-        .filter_map(|node| {
-            let level = match node.tag_name().name() {
-                "h1" => 1,
-                "h2" => 2,
-                "h3" => 3,
-                "h4" => 4,
-                "h5" => 5,
-                "h6" => 6,
-                _ => return None,
-            };
-            Some((node, level))
-        })
+        .filter_map(|node| heading_level(node).map(|level| (node, level)))
         .enumerate()
         .filter_map(|(ordinal, (node, level))| {
             let position = node.range().start;
@@ -95,6 +92,7 @@ pub(super) fn collect(
                     title,
                     fragment,
                     generated: existing.is_none(),
+                    opens_document: opening_heading == Some(node),
                 },
             ))
         })
@@ -104,31 +102,63 @@ pub(super) fn collect(
     }
 }
 
+fn heading_level(node: roxmltree::Node<'_, '_>) -> Option<u8> {
+    match node.tag_name().name() {
+        "h1" => Some(1),
+        "h2" => Some(2),
+        "h3" => Some(3),
+        "h4" => Some(4),
+        "h5" => Some(5),
+        "h6" => Some(6),
+        _ => None,
+    }
+}
+
 pub(super) fn attach(entries: &mut [TocEntry], sections: &[Section]) {
-    // A file may begin with the preceding chapter's continuation. Its owner is
-    // the last chapter boundary, even when the heading jumps to a new page.
-    let mut owned: Vec<_> = entries
-        .iter_mut()
-        .filter(|entry| entry.chapter.is_some())
-        .collect();
-    owned.sort_by_key(|entry| entry.chapter);
-    let mut owned = owned.into_iter().peekable();
-    while let Some(entry) = owned.next() {
-        let first = entry.chapter.unwrap();
-        let end = owned
-            .peek()
-            .and_then(|next| next.chapter)
-            .unwrap_or(sections.len());
-        let headings: Vec<_> = (first..end)
-            .flat_map(|index| {
-                sections[index]
+    // Every authored chapter starts a new range, including chapters inside a collection.
+    // Keep the first entry on each page as its owner. Other links on that page
+    // retain their authored hierarchy when merging headings.
+    let mut owners = vec![None; sections.len()];
+    for entry in epub::walk_toc(entries) {
+        if let Some(page) = entry.chapter {
+            owners[page].get_or_insert((entry.id.clone(), entry.fragment.clone()));
+        }
+    }
+
+    let mut headings = HashMap::<_, Vec<_>>::new();
+    let mut owner = None;
+    for (page, (section, start)) in sections.iter().zip(&owners).enumerate() {
+        if let Some(start) = start {
+            owner = Some(start);
+        }
+        if let Some((id, fragment)) = owner {
+            headings.entry(id.as_str()).or_default().extend(
+                section
                     .outline
                     .iter()
-                    .map(move |heading| (index, heading))
-            })
-            .collect();
-        merge(&mut entry.children, &headings, &entry.id);
+                    .filter(|heading| {
+                        // A whole-file TOC link can label its opening heading differently.
+                        start.is_none()
+                            || if fragment.is_empty() {
+                                !heading.opens_document
+                            } else {
+                                heading.fragment != *fragment
+                            }
+                    })
+                    .map(|heading| (page, heading)),
+            );
+        }
     }
+
+    fn attach_children(entries: &mut [TocEntry], headings: &HashMap<&str, Vec<(usize, &Heading)>>) {
+        for entry in entries {
+            attach_children(&mut entry.children, headings);
+            if let Some(outline) = headings.get(entry.id.as_str()) {
+                merge(&mut entry.children, outline, &entry.id);
+            }
+        }
+    }
+    attach_children(entries, &headings);
 }
 
 fn merge(entries: &mut Vec<TocEntry>, mut headings: &[(usize, &Heading)], owner: &str) {

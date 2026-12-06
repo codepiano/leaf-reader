@@ -1145,6 +1145,71 @@ mod tests {
     }
 
     #[test]
+    fn coreading_adds_missing_headings_under_nested_chapters() {
+        let source = r#"<body><div><h1 id="intro">Introduction<sup>[1]</sup></h1></div>
+            <p>Opening text.</p><h2>Unlisted section</h2></body>"#;
+        let doc = epub::parse_xml(source).unwrap();
+        let section = |title: &str| Section {
+            spine: 0,
+            chapter: Chapter {
+                title: title.into(),
+                path: String::new(),
+                start_fragment: String::new(),
+                end_fragment: String::new(),
+            },
+            range: None,
+            leading_heading: false,
+            outline: Vec::new(),
+        };
+        let mut sections = [
+            section("Book"),
+            section("Introduction"),
+            section("Continuation"),
+            section("Chronology"),
+        ];
+        outline::collect(
+            doc.root_element(),
+            &mut sections[1..2],
+            &HashSet::new(),
+            HashSet::from(["intro".into()]),
+        );
+        let continuation =
+            epub::parse_xml("<body><p>Continued text.</p><h2>Further reading</h2></body>").unwrap();
+        outline::collect(
+            continuation.root_element(),
+            &mut sections[2..3],
+            &HashSet::new(),
+            HashSet::new(),
+        );
+        let entry = |title: &str, chapter, children| TocEntry {
+            id: title.into(),
+            title: title.into(),
+            fragment: String::new(),
+            chapter,
+            children,
+        };
+        let mut toc = vec![entry(
+            "Book",
+            Some(0),
+            vec![
+                entry("Introduction", Some(1), vec![]),
+                entry("Chronology", Some(3), vec![]),
+            ],
+        )];
+        outline::attach(&mut toc, &sections);
+
+        let chapters = &toc[0].children;
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].title, "Chronology");
+        let children = &chapters[0].children;
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].title, "Unlisted section");
+        assert_eq!(children[0].chapter, Some(1));
+        assert_eq!(children[1].title, "Further reading");
+        assert_eq!(children[1].chapter, Some(2));
+    }
+
+    #[test]
     fn excerpt_cuts_at_child_book_boundaries_and_sanitizes_active_content() {
         let chapter = Chapter {
             title: "Child".into(),
