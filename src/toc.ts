@@ -4,6 +4,7 @@ export const walkToc = (nodes: Toc[]): Toc[] =>
 export class TocTree {
   private collapsed = new Set<string>();
   private key = "";
+  private selected?: HTMLElement;
   constructor(
     private el: HTMLElement,
     private count: HTMLElement,
@@ -25,6 +26,7 @@ export class TocTree {
     navigate: (chapter: number, fraction?: number, fragment?: string) => void,
     openPart: (id: string) => void,
   ) {
+    this.selected = undefined;
     this.key = `leaf.toc.${book.id}`;
     try {
       this.collapsed = new Set(
@@ -64,8 +66,17 @@ export class TocTree {
       body: string,
       classes = "",
       number?: number,
-    ) =>
-      `<details class="toc-group ${classes}" data-node="${esc(id)}" ${this.collapsed.has(id) ? "" : "open"}><summary title="${esc(title)}"><span class="toc-chevron" aria-hidden="true">›</span>${number === undefined ? "" : ordinal(number)}<span class="toc-title">${esc(title)}</span></summary><div class="toc-children">${body}</div></details>`;
+      link = "",
+    ) => {
+      const label = esc(title);
+      const toggle = link
+        ? `aria-label="展开或收起《${label}》的子目录"`
+        : `title="${label}"`;
+      const caption = link ? "" :
+        `${number === undefined ? "" : ordinal(number)}<span class="toc-title">${label}</span>`;
+      const details = `<details class="toc-group ${classes}" data-node="${esc(id)}" ${this.collapsed.has(id) ? "" : "open"}><summary ${toggle}><span class="toc-chevron" aria-hidden="true">›</span>${caption}</summary><div class="toc-children">${body}</div></details>`;
+      return link ? `<div class="toc-branch">${link}${details}</div>` : details;
+    };
     let number = 0;
     const nodes = (tree: Toc[]): string =>
       tree
@@ -75,10 +86,10 @@ export class TocTree {
           const group = n.children.length > 0;
           const jump =
             n.chapter !== null
-              ? `<button class="toc-item ${group ? "toc-jump" : ""}" data-chapter="${n.chapter}" data-toc="${indices.get(n)}" title="${title}">${group ? '<span class="toc-ordinal" aria-hidden="true">↳</span>' : ordinal(position)}<span class="toc-title">${group ? "从这里阅读" : title}</span></button>`
+              ? `<button class="toc-item" data-chapter="${n.chapter}" data-toc="${indices.get(n)}" title="${title}">${ordinal(position)}<span class="toc-title">${title}</span></button>`
               : "";
           return group
-            ? disclosure(n.id, n.title, jump + nodes(n.children), "", position)
+            ? disclosure(n.id, n.title, nodes(n.children), "", position, jump)
             : jump ||
                 `<div class="toc-label" title="${title}">${ordinal(position)}<span class="toc-title">${title}</span></div>`;
         })
@@ -110,7 +121,10 @@ export class TocTree {
       (b) =>
         (b.onclick = () => {
           const n = flat[Number(b.dataset.toc)];
-          if (n.chapter !== null) navigate(n.chapter, 0, n.fragment);
+          if (n.chapter !== null) {
+            this.selected = b;
+            navigate(n.chapter, 0, n.fragment);
+          }
         }),
     );
     this.el
@@ -118,8 +132,12 @@ export class TocTree {
       .forEach((b) => (b.onclick = () => openPart(b.dataset.part!)));
   }
   active(chapter: number, reveal = false) {
-    this.el.querySelectorAll<HTMLElement>("[data-chapter]").forEach((b) => {
-      const active = Number(b.dataset.chapter) === chapter;
+    const items = this.el.querySelectorAll<HTMLElement>("[data-chapter]");
+    if (this.selected?.dataset.chapter !== String(chapter)) {
+      this.selected = Array.from(items).find((b) => Number(b.dataset.chapter) === chapter);
+    }
+    items.forEach((b) => {
+      const active = b === this.selected;
       b.classList.toggle("active", active);
       if (active) b.setAttribute("aria-current", "true");
       else b.removeAttribute("aria-current");

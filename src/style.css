@@ -1529,9 +1529,6 @@ select {
   display: inline-block;
   text-align: center;
 }
-.toc-group[open] > .toc-group > summary .toc-chevron {
-  transform: none;
-}
 .toc-group[open] > summary > .toc-chevron {
   transform: rotate(90deg);
 }
@@ -1545,9 +1542,25 @@ select {
   gap: 8px;
   font-size: 11px;
 }
-.toc .toc-jump {
-  font-size: 10px;
-  color: var(--accent);
+.toc-branch {
+  position: relative;
+}
+.toc-branch > .toc-group {
+  margin: 0;
+}
+.toc-branch > .toc-group > summary {
+  position: absolute;
+  top: 0;
+  left: 0;
+  justify-content: center;
+  width: 24px;
+  height: 34px;
+  padding: 0;
+}
+.toc .toc-item,
+.toc .toc-label {
+  margin-left: 24px;
+  width: calc(100% - 24px);
 }
 .toc .toc-label {
   display: flex;

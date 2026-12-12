@@ -114,51 +114,68 @@ fn heading_level(node: roxmltree::Node<'_, '_>) -> Option<u8> {
     }
 }
 
-pub(super) fn attach(entries: &mut [TocEntry], sections: &[Section]) {
+pub(super) fn attach(entries: &mut [TocEntry], sections: &[Section]) -> HashMap<usize, String> {
     // Every authored chapter starts a new range, including chapters inside a collection.
     // Keep the first entry on each page as its owner. Other links on that page
     // retain their authored hierarchy when merging headings.
     let mut owners = vec![None; sections.len()];
     for entry in epub::walk_toc(entries) {
         if let Some(page) = entry.chapter {
-            owners[page].get_or_insert((entry.id.clone(), entry.fragment.clone()));
+            owners[page].get_or_insert(entry);
         }
     }
 
     let mut headings = HashMap::<_, Vec<_>>::new();
+    let mut continuations = HashMap::new();
     let mut owner = None;
-    for (page, (section, start)) in sections.iter().zip(&owners).enumerate() {
-        if let Some(start) = start {
-            owner = Some(start);
-        }
-        if let Some((id, fragment)) = owner {
-            headings.entry(id.as_str()).or_default().extend(
-                section
-                    .outline
-                    .iter()
-                    .filter(|heading| {
-                        // A whole-file TOC link can label its opening heading differently.
-                        start.is_none()
-                            || if fragment.is_empty() {
-                                !heading.opens_document
-                            } else {
-                                heading.fragment != *fragment
-                            }
-                    })
-                    .map(|heading| (page, heading)),
-            );
+    for (page, (section, start)) in sections.iter().zip(owners).enumerate() {
+        owner = start.or(owner);
+        let Some(entry) = owner else { continue };
+        let outline = headings.entry(entry.id.clone()).or_default();
+        for heading in &section.outline {
+            if start.is_some() {
+                // A whole-file TOC link can label its opening heading differently.
+                if (entry.fragment.is_empty() && heading.opens_document)
+                    || entry.fragment == heading.fragment
+                {
+                    continue;
+                }
+            } else if heading.opens_document
+                && heading
+                    .title
+                    .split_whitespace()
+                    .eq(entry.title.split_whitespace())
+            {
+                // An EPUB can put the preamble and its heading in separate spine files.
+                // Keep the authored link to the preamble and select it on both pages.
+                continuations.insert(page, entry.id.clone());
+            }
+            outline.push((page, heading));
         }
     }
 
-    fn attach_children(entries: &mut [TocEntry], headings: &HashMap<&str, Vec<(usize, &Heading)>>) {
+    fn attach_children(
+        entries: &mut [TocEntry],
+        headings: &HashMap<String, Vec<(usize, &Heading)>>,
+        continuations: &HashMap<usize, String>,
+    ) {
         for entry in entries {
-            attach_children(&mut entry.children, headings);
-            if let Some(outline) = headings.get(entry.id.as_str()) {
-                merge(&mut entry.children, outline, &entry.id);
+            attach_children(&mut entry.children, headings, continuations);
+            if let Some(outline) = headings.get(&entry.id) {
+                // A repeated chapter heading ends the preamble's heading hierarchy.
+                for group in outline
+                    .split(|(page, heading)| {
+                        heading.opens_document && continuations.contains_key(page)
+                    })
+                    .filter(|group| !group.is_empty())
+                {
+                    merge(&mut entry.children, group, &entry.id);
+                }
             }
         }
     }
-    attach_children(entries, &headings);
+    attach_children(entries, &headings, &continuations);
+    continuations
 }
 
 fn merge(entries: &mut Vec<TocEntry>, mut headings: &[(usize, &Heading)], owner: &str) {

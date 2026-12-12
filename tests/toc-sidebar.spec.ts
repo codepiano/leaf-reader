@@ -98,3 +98,33 @@ test("pointer and keyboard resize the directory, retaining space for reading and
   await expect(panel).toBeHidden();
   await expect(page.locator("#toc-toggle")).toBeFocused();
 });
+
+test("chapter titles navigate separately from the disclosure and highlight a single target", async ({ page }) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await page.locator("#demo").click();
+  const chapter = page.frameLocator("#reader").locator("h1");
+  const parent = page.locator('#toc [data-toc="0"]');
+  const child = page.locator('#toc [data-toc="1"]');
+  const toggle = page.locator('#toc [data-node="toc-0"] > summary');
+  const current = page.locator('#toc [aria-current="true"]');
+  await expect(current).toHaveText("01窗边的一小时");
+  await expect(parent).toHaveText("01窗边的一小时");
+  await page.locator('#toc [data-toc="2"]').click();
+  await expect(chapter).toHaveText("散步的意义");
+  await toggle.click();
+  await expect(child).toBeHidden();
+  await expect(chapter).toHaveText("散步的意义");
+  await parent.click();
+  await expect(chapter).toHaveText("窗边的一小时");
+  await expect(child).toBeHidden();
+  await toggle.press("Space");
+  await expect(child).toBeVisible();
+  await child.click();
+  await expect(current).toHaveText("02留一点空白");
+  await parent.press("Enter");
+  await expect(current).toHaveText("01窗边的一小时");
+  await expect(child).toBeVisible();
+  await toggle.focus();
+  await page.locator("#toc-panel").screenshot({ path: "test-results/toc-controls.png" });
+});

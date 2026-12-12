@@ -28,10 +28,15 @@
   padding: 0;
 }
 
+#reading-toc li {
+  position: relative;
+  --toggle-width: 1.6rem;
+}
+
 #reading-toc ul ul {
-  margin-inline-start: 0.5rem;
-  padding-inline-start: 0.5rem;
-  border-inline-start: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  margin-inline-start: 0.78rem;
+  padding-inline-start: 0.25rem;
+  border-inline-start: 1px solid color-mix(in srgb, currentColor 14%, transparent);
 }
 
 #reading-toc :is(summary, a) {
@@ -39,16 +44,49 @@
 }
 
 #reading-toc li :is(summary, a, span) {
-  padding: 0.35rem 0.45rem;
-  border-radius: 0.3rem;
+  display: block;
+  padding: 0.4rem 0.35rem;
+  border-radius: 0.35rem;
 }
 
 #reading-toc li :is(a, span) {
-  display: block;
+  margin-inline-start: var(--toggle-width);
+  text-decoration: none;
 }
 
-#reading-toc li > details > a {
-  margin-inline-start: 0.8rem;
+#reading-toc li summary {
+  list-style: none;
+  padding-inline-start: calc(var(--toggle-width) + 0.35rem);
+}
+
+#reading-toc li summary::-webkit-details-marker {
+  display: none;
+}
+
+/* The link and disclosure are separate focus targets on the same row. */
+#reading-toc a + details > summary {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: var(--toggle-width);
+  height: calc(1.5em + 0.8rem);
+  padding: 0;
+}
+
+#reading-toc li summary::before {
+  content: "";
+  position: absolute;
+  left: 0.58rem;
+  top: calc(0.75em + 0.2rem);
+  width: 0.38rem;
+  height: 0.38rem;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  opacity: 0.75;
+}
+
+#reading-toc li details[open] > summary::before {
+  transform: rotate(45deg);
 }
 
 #reading-toc :is(a:hover, li summary:hover) {
@@ -56,7 +94,7 @@
 }
 
 #reading-toc [aria-current="location"] {
-  background: color-mix(in srgb, currentColor 12%, transparent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
   font-weight: 650;
 }
 

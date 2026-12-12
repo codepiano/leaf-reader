@@ -88,6 +88,7 @@ impl Share {
 struct BrowserView {
     sections: Vec<Section>,
     toc: Vec<TocEntry>,
+    continuations: HashMap<usize, String>,
 }
 
 struct Section {
@@ -103,6 +104,7 @@ impl BrowserView {
         let mut view = Self {
             sections: Vec::new(),
             toc: session.view_toc.clone(),
+            continuations: HashMap::new(),
         };
         let mut page = 0;
         let mut remaining = 32 * 1024 * 1024;
@@ -286,7 +288,7 @@ impl BrowserView {
             }
         }
         remap(&mut view.toc, &targets);
-        outline::attach(&mut view.toc, &view.sections);
+        view.continuations = outline::attach(&mut view.toc, &view.sections);
         (view, page)
     }
 }
@@ -555,13 +557,7 @@ fn content(
         excerpt(&source, chapter)?
     };
     let source = outline::with_anchors(source, &section.outline);
-    let toc = render_toc(
-        key,
-        &view.toc,
-        index,
-        entry.as_deref(),
-        &chapter.start_fragment,
-    );
+    let toc = render_toc(key, view, index, entry.as_deref(), &chapter.start_fragment);
     Ok((
         page(
             key,
@@ -618,11 +614,12 @@ const BOOK_ANCHOR_PREFIX: &str = "book-anchor-";
 
 fn render_toc(
     key: &str,
-    tree: &[TocEntry],
+    view: &BrowserView,
     index: usize,
     requested: Option<&str>,
     start_fragment: &str,
 ) -> String {
+    let tree = &view.toc;
     if tree.is_empty() {
         return String::new();
     }
@@ -635,6 +632,10 @@ fn render_toc(
     };
     let current = chapter_entries()
         .find(|entry| Some(entry.id.as_str()) == requested)
+        .or_else(|| {
+            let owner = view.continuations.get(&index)?;
+            entries.iter().copied().find(|entry| entry.id == *owner)
+        })
         .or_else(|| chapter_entries().find(|entry| entry.fragment == start_fragment))
         .or_else(|| chapter_entries().next());
     let mut expanded = HashSet::new();
@@ -687,15 +688,6 @@ fn write_toc_entries(
         } else {
             ""
         };
-        let group = !entry.children.is_empty();
-        if group {
-            let open = if expanded.contains(entry.id.as_str()) {
-                " open"
-            } else {
-                ""
-            };
-            write!(html, "<details{open}><summary{active}>{title}</summary>").unwrap();
-        }
         if let Some(chapter) = entry.chapter {
             let id = text_book::encode_path(&entry.id);
             let fragment = if entry.fragment.is_empty() {
@@ -706,22 +698,30 @@ fn write_toc_entries(
                     text_book::encode_path(&entry.fragment)
                 )
             };
-            let active_link = if group { "" } else { active };
             write!(
                 html,
-                r#"<a href="/{key}/chapter/{chapter}?toc={id}{fragment}"{active_link}"#
+                r#"<a href="/{key}/chapter/{chapter}?toc={id}{fragment}"{active}>{title}</a>"#
             )
             .unwrap();
-            if group {
-                write!(html, r#" aria-label="从{title}开始阅读">从这里阅读"#).unwrap();
-            } else {
-                write!(html, ">{title}").unwrap();
-            }
-            html.push_str("</a>");
-        } else if !group {
+        } else if entry.children.is_empty() {
             write!(html, "<span>{title}</span>").unwrap();
         }
-        if group {
+        if !entry.children.is_empty() {
+            let open = if expanded.contains(entry.id.as_str()) {
+                " open"
+            } else {
+                ""
+            };
+            write!(html, "<details{open}>").unwrap();
+            if entry.chapter.is_some() {
+                write!(
+                    html,
+                    r#"<summary aria-label="展开或收起《{title}》的子目录"></summary>"#
+                )
+                .unwrap();
+            } else {
+                write!(html, "<summary>{title}</summary>").unwrap();
+            }
             write_toc_entries(html, key, &entry.children, current, expanded);
             html.push_str("</details>");
         }
@@ -997,7 +997,7 @@ mod tests {
         .unwrap();
         assert!(html.contains(r#"<details id="reading-toc" open><summary>目录</summary>"#));
         assert!(html.contains("<details open><summary>三册随笔合集</summary>"));
-        assert!(html.contains("<details open><summary>第二本：散步</summary>"));
+        assert!(html.contains(">第二本：散步</a><details open><summary aria-label="));
         assert!(html.contains("<details><summary>第一本：窗边</summary>"));
         assert!(html.contains("<details><summary>第三本：夜读</summary>"));
         assert!(html.contains(r#"href="/key/chapter/2?toc=toc%2D0%2D1%2D1#book-anchor-b2" aria-current="location">午后的光"#));
@@ -1105,6 +1105,10 @@ mod tests {
 
         let second = read("chapter/1");
         assert!(!second.contains("First paragraph."));
+        assert!(!second.contains("从这里阅读"));
+        assert!(second.contains(
+            r#"aria-current="location">Second chapter</a><details open><summary aria-label="#
+        ));
         assert!(second.contains(r#"<h1><a id="book-anchor-two" rel="noopener noreferrer"></a><span>Chapter two</span></h1>"#));
         assert!(second.contains(
             r#"<aside epub:type="epigraph"><blockquote>Quoted words.</blockquote></aside>"#
@@ -1173,8 +1177,10 @@ mod tests {
             &HashSet::new(),
             HashSet::from(["intro".into()]),
         );
-        let continuation =
-            epub::parse_xml("<body><p>Continued text.</p><h2>Further reading</h2></body>").unwrap();
+        let continuation = epub::parse_xml(
+            "<body><h2>Introduction</h2><p>Continued text.</p><h3>Further reading</h3></body>",
+        )
+        .unwrap();
         outline::collect(
             continuation.root_element(),
             &mut sections[2..3],
@@ -1196,9 +1202,13 @@ mod tests {
                 entry("Chronology", Some(3), vec![]),
             ],
         )];
-        outline::attach(&mut toc, &sections);
-
-        let chapters = &toc[0].children;
+        let continuations = outline::attach(&mut toc, &sections);
+        let view = BrowserView {
+            sections: sections.into(),
+            toc,
+            continuations,
+        };
+        let chapters = &view.toc[0].children;
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[1].title, "Chronology");
         let children = &chapters[0].children;
@@ -1207,6 +1217,17 @@ mod tests {
         assert_eq!(children[0].chapter, Some(1));
         assert_eq!(children[1].title, "Further reading");
         assert_eq!(children[1].chapter, Some(2));
+
+        // The link stays on the original page even when the body starts on the next.
+        for page in [1, 2] {
+            let html = render_toc("key", &view, page, None, "");
+            assert_eq!(html.matches(">Introduction</a>").count(), 1);
+            assert!(html.contains(
+                r#"/key/chapter/1?toc=Introduction" aria-current="location">Introduction</a>"#
+            ));
+        }
+        let subsection = render_toc("key", &view, 2, Some(&children[1].id), "");
+        assert!(subsection.contains(r#"aria-current="location">Further reading</a>"#));
     }
 
     #[test]
@@ -1217,7 +1238,7 @@ mod tests {
             start_fragment: "start".into(),
             end_fragment: "stop".into(),
         };
-        let source = r#"<html><head><title>metadata</title></head><body>before<div><p id="start">keep</p><script>hide-me</script><img src="../pic.jpg" onerror="handler()"/><img src="https://example.invalid/leak.png"/><p id="stop">after</p></div></body></html>"#;
+        let source = r#"<html><head><title>metadata</title></head><body>before-boundary<div><p id="start">keep</p><script>hide-me</script><img src="../pic.jpg" onerror="handler()"/><img src="https://example.invalid/leak.png"/><p id="stop">after-boundary</p></div></body></html>"#;
         let html = page(
             "key",
             0..1,
@@ -1237,11 +1258,11 @@ mod tests {
         assert!(html.contains("/key/image/pic%2Ejpg"));
         for excluded in [
             "metadata",
-            "before",
+            "before-boundary",
             "hide-me",
             "handler()",
             "example.invalid",
-            "after",
+            "after-boundary",
         ] {
             assert!(!html.contains(excluded), "unexpected {excluded}");
         }
