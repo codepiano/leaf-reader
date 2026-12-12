@@ -821,6 +821,7 @@ nav a{{color:inherit}} {transcript}
 {directory_styles}
 #book-text :is(blockquote,[epub\:type~="epigraph"],[role="doc-epigraph"]):not(:is(blockquote,[epub\:type~="epigraph"],[role="doc-epigraph"]) *){{margin:1.5em 0;padding-inline-start:1em;border-inline-start:2px solid currentColor}}
 #book-text :is(blockquote,[epub\:type~="epigraph"],[role="doc-epigraph"]) p{{margin-block:.55em}}
+#book-text{{display:flow-root}}
 {typography}
 </style>
 <header>{title} · Leaf 共读</header>
